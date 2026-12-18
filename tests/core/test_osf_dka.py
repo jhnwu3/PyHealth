@@ -315,10 +315,14 @@ class TestGlucoseWindows:
         assert all(end < dka for end in ends)  # nothing at or after the first DKA
         positives = [e for e, s in zip(ends, samples) if s["label"] == 1]
         assert positives[0] == datetime(2024, 1, 30) and positives[-1] == datetime(2024, 2, 5)
-        times, values = samples[0]["glucose"]
-        assert times[0] == datetime(2024, 1, 1) and times[-1] == datetime(2024, 1, 7, 23)
-        assert max(times) < ends[0]  # input stops before the prediction time
-        assert values.shape[1] == 1 and np.isnan(values[0, 0]) and np.isnan(values[-1, 0])
+        glucose = samples[0]["glucose"]
+        # Hours 0..167 of Jan 1-7: the input stops before the Jan 8 prediction time.
+        assert glucose["time"][0] == 0.0 and glucose["time"][-1] == 167.0
+        assert glucose["values"].shape == (168, 1)
+        assert not np.isnan(glucose["values"]).any()  # hourly readings fill every step
+        gappy = task(self._patient("G2", _hourly(datetime(2024, 1, 1), 10)[::2],
+                                   last_dx=datetime(2024, 3, 1)))[0]
+        assert np.isnan(gappy["glucose"]["values"][1::2]).all()  # odd hours missing
 
     def test_follow_up_and_coverage(self):
         from datetime import timedelta
@@ -390,23 +394,30 @@ def glucose_root(tmp_path_factory) -> Path:
     return root
 
 
+# Training part holds one patient with DKA and one without, so it has both labels.
+GLUCOSE_SPLIT = (["G1", "G3"], ["G2", "G4"])
+
+
 class TestGlucoseWindowsWithRNN:
     def test_dataset_task_and_rnn(self, glucose_root, tmp_path):
         import torch
         from datetime import timedelta
 
-        from pyhealth.datasets import get_dataloader
+        from pyhealth.datasets import SubjectSplit, get_dataloader
         from pyhealth.models import RNN
         from pyhealth.tasks import DKAGlucoseWindowsOSF
 
         task = DKAGlucoseWindowsOSF(window=timedelta(days=7), horizon=timedelta(days=7))
         dataset = OSFDKADataset(root=str(glucose_root), tables=task.tables(), cache_dir=tmp_path)
-        samples = dataset.set_task(task)
-        labels = [int(s["label"].item()) for s in samples]
+        # Processors learn the z-score from the training patients only.
+        train, held_out = dataset.set_task(task, split=SubjectSplit(GLUCOSE_SPLIT))
+        samples = train
+        labels = [int(s["label"].item()) for s in train] + [int(s["label"].item()) for s in held_out]
         assert sum(labels) == 2 * 7  # G1 and G2: Jan 29 .. Feb 4 predict the Feb 5 DKA
         assert 0 < labels.count(0)
-        first = samples[0]["glucose"]
-        assert first.shape == (7 * 24, 2)  # hourly steps; value + missing indicator
+        value, mask = samples[0]["glucose"]  # the default "dense" view
+        assert value.shape == (7 * 24, 2)  # hourly steps; value + missing indicator
+        assert mask.shape == (7 * 24,)
 
         model = RNN(dataset=samples, embedding_dim=16, hidden_dim=16)
         batch = next(iter(get_dataloader(samples, batch_size=8, shuffle=True)))
@@ -418,19 +429,91 @@ class TestGlucoseWindowsWithRNN:
     def test_trainer_with_patient_split(self, glucose_root, tmp_path):
         from datetime import timedelta
 
-        from pyhealth.datasets import PatientSplit, get_dataloader
+        from pyhealth.datasets import SubjectSplit, get_dataloader
         from pyhealth.models import RNN
         from pyhealth.tasks import DKAGlucoseWindowsOSF
         from pyhealth.trainer import Trainer
 
         task = DKAGlucoseWindowsOSF(window=timedelta(days=7), horizon=timedelta(days=7))
         dataset = OSFDKADataset(root=str(glucose_root), tables=task.tables(), cache_dir=tmp_path)
-        train, val, test = dataset.set_task(task, split=PatientSplit(ratios=(0.5, 0.25, 0.25), seed=0))
-        patients = [{s["patient_id"] for s in part} for part in (train, val, test)]
-        assert not (patients[0] & patients[1]) and not (patients[0] & patients[2])
+        train, test = dataset.set_task(task, split=SubjectSplit(GLUCOSE_SPLIT))
+        patients = [{s["patient_id"] for s in part} for part in (train, test)]
+        assert not (patients[0] & patients[1])
         trainer = Trainer(model=RNN(dataset=train, embedding_dim=8, hidden_dim=8),
                           metrics=["roc_auc", "pr_auc"], enable_logging=False)
         trainer.train(train_dataloader=get_dataloader(train, batch_size=16, shuffle=True),
                       epochs=1)
         scores = trainer.evaluate(get_dataloader(test, batch_size=16, shuffle=False))
         assert "loss" in scores
+
+
+class TestGlucoseWindowViews:
+    """Each view of the task runs with a model that reads it."""
+
+    @pytest.fixture(scope="class")
+    def dataset(self, glucose_root, tmp_path_factory):
+        from pyhealth.tasks import DKAGlucoseWindowsOSF
+
+        return OSFDKADataset(root=str(glucose_root), tables=DKAGlucoseWindowsOSF().tables(),
+                             cache_dir=tmp_path_factory.mktemp("views_cache"))
+
+    def _samples(self, dataset, **kwargs):
+        """Training samples of one view; processors fitted on G1 and G3."""
+        from datetime import timedelta
+
+        from pyhealth.datasets import SubjectSplit
+        from pyhealth.tasks import DKAGlucoseWindowsOSF
+
+        task = DKAGlucoseWindowsOSF(window=timedelta(days=7), horizon=timedelta(days=7), **kwargs)
+        train, _ = dataset.set_task(task, split=SubjectSplit(GLUCOSE_SPLIT))
+        return task, train
+
+    def _step(self, model, samples):
+        import torch
+
+        from pyhealth.datasets import get_dataloader
+
+        batch = next(iter(get_dataloader(samples, batch_size=8, shuffle=False)))
+        out = model(**batch)
+        out["loss"].backward()
+        assert out["y_prob"].shape == (8, 1) and torch.isfinite(out["loss"])
+
+    def test_views_offered(self):
+        from pyhealth.tasks import DKAGlucoseWindowsOSF
+
+        assert set(DKAGlucoseWindowsOSF.views) == {"dense", "jagged", "tabular", "events"}
+        assert DKAGlucoseWindowsOSF().view == "dense"
+
+    @pytest.mark.parametrize("name", ["RNN", "StageNet", "Transformer"])
+    def test_dense_models(self, dataset, name):
+        import pyhealth.models as models
+
+        model_cls = getattr(models, name)
+        task, samples = self._samples(dataset, model=model_cls)
+        assert task.view == "dense"
+        self._step(model_cls(dataset=samples), samples)
+
+    def test_jagged_with_rnn_v2(self, dataset):
+        from pyhealth.models import RNN_V2
+
+        task, samples = self._samples(dataset, model=RNN_V2)
+        assert task.view == "jagged"
+        model = RNN_V2(dataset=samples, embedding_dim={"glucose": [{"values": 16}]}, hidden_dim=16)
+        self._step(model, samples)
+
+    def test_tabular_with_logistic_regression(self, dataset):
+        from pyhealth.models import LogisticRegression
+
+        task, samples = self._samples(dataset, view="tabular")
+        self._step(LogisticRegression(dataset=samples), samples)
+
+    def test_events_view_processes(self, dataset):
+        _, samples = self._samples(dataset, view="events")
+        assert len(samples) > 0 and samples[0]["glucose"] is not None
+
+    def test_same_samples_and_labels_in_every_view(self, dataset):
+        labels = {}
+        for view in ("dense", "jagged", "tabular"):
+            _, samples = self._samples(dataset, view=view)
+            labels[view] = sorted((s["record_id"], int(s["label"].item())) for s in samples)
+        assert labels["dense"] == labels["jagged"] == labels["tabular"]

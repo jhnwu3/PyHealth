@@ -446,10 +446,9 @@ class DKAGlucoseWindowsOSF(BaseTask):
     every ``stride``. Each prediction time ``t`` gives one sample:
 
     - Input ``glucose``: hourly (``resolution``) mean CGM glucose over
-      ``[t - window, t)``, from Dexcom and Glooko combined. Steps with no
-      reading are left missing; the processor z-scores the values, marks
-      missing steps with an indicator and forward-fills them. Nothing at or
-      after ``t`` is used.
+      ``[t - window, t)``, from Dexcom and Glooko combined, as
+      ``{"time": hours since the window start, "values": [steps, 1]}`` with
+      NaN for steps without a reading. Nothing at or after ``t`` is used.
     - Label: 1 if the patient's first DKA (see :func:`dka_times`) falls in
       ``(t, t + horizon]``, else 0.
 
@@ -463,6 +462,21 @@ class DKAGlucoseWindowsOSF(BaseTask):
           encounter) at or after ``t + horizon``, so "no DKA" means "no DKA
           seen during a horizon we observed".
 
+    Views:
+        The samples are fixed; a view only decides how ``glucose`` becomes
+        model input. Each applies forward fill, then the training mean,
+        z-scoring and a missing-value indicator where it imputes or scales.
+
+        - ``"dense"`` (default): a ``[steps, 2]`` tensor with a step mask,
+          for the sequence models (RNN, StageNet, Transformer, RETAIN, ...).
+        - ``"jagged"``: the same values as a record structure, for RNN_V2.
+        - ``"tabular"``: last, mean, minimum and maximum over the window and
+          the fraction of steps measured, for tree and linear models.
+        - ``"events"``: one coded event per reading, nothing imputed or
+          scaled, for the EHR foundation models.
+
+        Choose one with ``view=`` or ``model=``; see :class:`BaseTask`.
+
     Args:
         window: Length of the glucose input. Defaults to 14 days.
         horizon: How far ahead to look for DKA. Defaults to 30 days.
@@ -470,6 +484,8 @@ class DKAGlucoseWindowsOSF(BaseTask):
         resolution: Step of the glucose series. Defaults to 1 hour.
         min_coverage: Least fraction of steps with a reading. Defaults to 0.5.
         require_follow_up: See Censoring. Defaults to True.
+        **kwargs: ``view``, ``model`` or ``view_overrides``, passed to
+            :class:`BaseTask`.
 
     Examples:
         >>> from pyhealth.datasets import OSFDKADataset
@@ -480,9 +496,51 @@ class DKAGlucoseWindowsOSF(BaseTask):
         ...                         cache_dir="/path/to/protected/cache")
         >>> samples = dataset.set_task(task)
         >>> model = RNN(dataset=samples)
+        >>> from pyhealth.models import StageNet
+        >>> samples = dataset.set_task(DKAGlucoseWindowsOSF(model=StageNet))
     """
 
     task_name: str = "DKAGlucoseWindowsOSF"
+
+    views: ClassVar[Dict[str, Dict[str, Any]]] = {
+        "dense": {
+            "glucose": (
+                "dense_series",
+                {"forward_fill": True, "normalize": True, "missing_indicator": True},
+            ),
+        },
+        "jagged": {
+            "glucose": (
+                "jagged",
+                {
+                    "levels": [
+                        {
+                            "ordering": "series",
+                            "values": [1],
+                            "impute": [
+                                {"method": "forward_fill"},
+                                {"method": "mean", "by_dims": ()},
+                                {"method": "zero"},
+                            ],
+                            "normalize": {"method": "zscore"},
+                            "missing_indicator": True,
+                        }
+                    ]
+                },
+            ),
+        },
+        "tabular": {
+            "glucose": ("tabular_series", {"forward_fill": True, "normalize": True}),
+        },
+        "events": {
+            "glucose": (
+                "event_stream",
+                {"names": ["glucose"], "codes": {}, "units": {"glucose": "mg/dL"}},
+            ),
+        },
+    }
+    default_view: ClassVar[str] = "dense"
+    output_schema: Dict[str, str] = {"label": "binary"}
 
     def __init__(
         self,
@@ -492,7 +550,9 @@ class DKAGlucoseWindowsOSF(BaseTask):
         resolution: timedelta = timedelta(hours=1),
         min_coverage: float = 0.5,
         require_follow_up: bool = True,
+        **kwargs: Any,
     ) -> None:
+        super().__init__(**kwargs)
         if window % resolution or window <= timedelta(0):
             raise ValueError("window must be a positive multiple of resolution")
         self.window = window
@@ -502,14 +562,8 @@ class DKAGlucoseWindowsOSF(BaseTask):
         self.min_coverage = min_coverage
         self.require_follow_up = require_follow_up
         self.steps = window // resolution
-        self.input_schema: Dict[str, Tuple[str, Dict[str, Any]]] = {
-            "glucose": ("timeseries", {
-                "sampling_rate": resolution,
-                "normalization": "zscore",
-                "missing_indicators": True,
-            }),
-        }
-        self.output_schema: Dict[str, str] = {"label": "binary"}
+        step_hours = resolution / timedelta(hours=1)
+        self._times = [float(k * step_hours) for k in range(self.steps)]
 
     def tables(self) -> List[str]:
         """The OSFDKADataset tables this task reads."""
@@ -561,14 +615,13 @@ class DKAGlucoseWindowsOSF(BaseTask):
             if hi - lo >= self.min_coverage * self.steps:
                 label = int(first_dka is not None and t < first_dka <= t + self.horizon)
                 if label or not self.require_follow_up or last_seen >= t + self.horizon:
-                    # Anchor the first and last steps so every series has
-                    # ``steps`` rows, starting at t - window.
-                    times = [t - self.window, *starts[lo:hi], t - self.resolution]
-                    values = np.concatenate([[np.nan], means[lo:hi], [np.nan]])[:, None]
+                    values = np.full((self.steps, 1), np.nan)
+                    step = [(start - (t - self.window)) // self.resolution for start in starts[lo:hi]]
+                    values[step, 0] = means[lo:hi]
                     samples.append({
                         "patient_id": patient.patient_id,
                         "record_id": f"{patient.patient_id}_{t:%Y%m%d}",
-                        "glucose": (times, values),
+                        "glucose": {"time": list(self._times), "values": values},
                         "label": label,
                     })
             t += self.stride

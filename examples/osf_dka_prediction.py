@@ -28,10 +28,12 @@ Examples:
         python examples/osf_dka_prediction.py ... --train --glucose
 
     Forecast a first DKA from the last 14 days of hourly CGM glucose, one
-    window per day, with an RNN::
+    window per day. ``--model`` picks the model, and with it the task's view
+    (dense for RNN, StageNet and Transformer; jagged for RNN_V2; tabular for
+    LogisticRegression)::
 
         python examples/osf_dka_prediction.py ... --task glucose-windows --train \\
-            --window-days 14 --horizon-days 30
+            --model StageNet --window-days 14 --horizon-days 30
 """
 
 import argparse
@@ -41,7 +43,8 @@ from datetime import timedelta
 import torch
 
 from pyhealth.datasets import OSFDKADataset, PatientSplit, get_dataloader
-from pyhealth.models import MLP, RNN
+import pyhealth.models as models
+from pyhealth.models import MLP
 from pyhealth.tasks import DKAGlucoseWindowsOSF, DKAPredictionOSF, DKASanityCheckOSF
 from pyhealth.trainer import Trainer
 
@@ -64,7 +67,13 @@ def parse_args() -> argparse.Namespace:
                         help="glucose-windows: days ahead to look for a first DKA.")
     parser.add_argument("--stride-days", type=int, default=1,
                         help="glucose-windows: days between prediction times.")
-    parser.add_argument("--train", action="store_true", help="Train and evaluate an MLP.")
+    parser.add_argument(
+        "--model",
+        choices=["RNN", "StageNet", "Transformer", "RNN_V2", "LogisticRegression"],
+        default="RNN",
+        help="glucose-windows: the model; the task uses the view it reads.",
+    )
+    parser.add_argument("--train", action="store_true", help="Train and evaluate the model (an MLP, or --model for glucose-windows).")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-4)
@@ -97,7 +106,9 @@ def main() -> None:
             window=timedelta(days=args.window_days),
             horizon=timedelta(days=args.horizon_days),
             stride=timedelta(days=args.stride_days),
+            model=getattr(models, args.model),
         )
+        print(f"View: {task.view}")
     else:
         task = DKAPredictionOSF(glucose=args.glucose)
     dataset = OSFDKADataset(
@@ -113,12 +124,6 @@ def main() -> None:
         print_labels("All patients", dataset.set_task(DKASanityCheckOSF()))
         return
 
-    if not args.train:
-        samples = dataset.set_task(task)
-        print_labels("Included samples", samples)
-        print(f"  patients: {len({s['patient_id'] for s in samples})}")
-        return
-
     # Processors are fitted on the training patients only. Splitting by
     # patient keeps one patient's overlapping windows in a single split.
     train, val, test = dataset.set_task(
@@ -126,8 +131,16 @@ def main() -> None:
     )
     for name, part in (("Train", train), ("Validation", val), ("Test", test)):
         print_labels(name, part)
+        print(f"  patients: {len({s['patient_id'] for s in part})}")
+    if not args.train:
+        return
 
-    model = RNN(dataset=train) if args.task == "glucose-windows" else MLP(dataset=train)
+    if args.task != "glucose-windows":
+        model = MLP(dataset=train)
+    elif args.model == "RNN_V2":
+        model = models.RNN_V2(dataset=train, embedding_dim={"glucose": [{"values": 128}]})
+    else:
+        model = getattr(models, args.model)(dataset=train)
     trainer = Trainer(
         model=model,
         device=device,
