@@ -307,3 +307,20 @@ class TestDiagnose:
         text = repr(report)
         for word in ("Jane", "Doe", "John", "Smith", "Maria", "Lee"):
             assert word not in text
+
+
+class TestCheckGlookoTimes:
+    def test_counts_and_shapes_without_values(self, layout):
+        from pyhealth.datasets.osf_dka_glucose import check_glooko_times
+
+        report = check_glooko_times(str(layout["glooko"]))
+        assert sorted(report) == ["bolus", "carbs", "cgm"]
+        cgm = report["cgm"]
+        assert cgm["files"] == 3
+        assert cgm["chosen_column"] == "glooko_timestamp"
+        stats = cgm["columns"]["glooko_timestamp"]
+        assert (stats["parsed"], stats["blank"], stats["bad"]) == (5, 1, 1)
+        assert stats["files_with_bad"] == 1
+        assert stats["bad_shapes"] == [("99/99/9999 99:99", 1)]
+        assert report["carbs"]["files_empty"] == 1
+        assert "01/02/2024" not in repr(report)

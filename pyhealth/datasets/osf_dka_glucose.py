@@ -765,3 +765,81 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
     pd.DataFrame(failures, columns=["path", "error"]).to_csv(out / PREPARE_REVIEW, index=False)
     counts["glucose_config"] = str(_write_glucose_config(out, kinds))
     return dict(counts)
+
+
+def _glooko_files(glooko_root: str) -> Iterable[Path]:
+    """Every CSV under the Glooko patient folders that have an interval subfolder."""
+    for folder in sorted(p for p in Path(glooko_root).iterdir() if p.is_dir()):
+        for interval in sorted(folder.iterdir()):
+            if interval.is_dir() and _INTERVAL.match(interval.name):
+                yield from sorted(interval.rglob("*.csv"))
+
+
+def check_glooko_times(
+    glooko_root: str, time_format: str = GLOOKO_TIME_FORMAT, n_shapes: int = 5
+) -> Dict[str, Dict[str, object]]:
+    """Checks whether Glooko time columns parse, without showing any values.
+
+    Reads every CSV in every Glooko patient folder. For each file kind and
+    each column whose name contains ``time`` or ``date``, counts blank,
+    parsed and unparsed values, and the files where any value didn't parse.
+    Unparsed values are summarised by :func:`name_shape` only (digits as 9,
+    letters as ``a``), never shown.
+
+    Args:
+        glooko_root: Directory holding the Glooko patient folders.
+        time_format: Expected format. Defaults to ``YYYY-MM-DD HH:MM``.
+        n_shapes: How many of the most common unparsed shapes to report.
+
+    Returns:
+        ``{kind: {...}}`` with ``files``, ``files_empty``, ``files_failed``,
+        ``rows``, ``chosen_column`` (what :func:`prepare_osf_glucose` will
+        use), and per time-like column its ``blank``, ``parsed``, ``bad``,
+        ``files_with_bad`` and ``bad_shapes``.
+    """
+    report: Dict[str, Dict[str, object]] = {}
+    shapes: Dict[Tuple[str, str], Counter] = defaultdict(Counter)
+    for path in _glooko_files(glooko_root):
+        kind = _glooko_kind(path)
+        entry = report.setdefault(kind, {"files": 0, "files_empty": 0, "files_failed": 0,
+                                         "rows": 0, "columns": {}})
+        entry["files"] += 1
+        try:
+            header = _glooko_header(path)
+            if not header:
+                entry["files_empty"] += 1
+                continue
+            columns = glooko_columns(header)
+            frame = pd.read_csv(
+                path, skiprows=2, header=None, names=columns, index_col=False,
+                dtype=str, keep_default_na=False, encoding="utf-8-sig",
+                encoding_errors="replace", on_bad_lines="skip",
+            )
+        except pd.errors.EmptyDataError:
+            entry["files_empty"] += 1
+            continue
+        except Exception:  # noqa: BLE001
+            entry["files_failed"] += 1
+            continue
+        entry["rows"] += len(frame)
+        for column in columns:
+            if "time" not in column and "date" not in column:
+                continue
+            stats = entry["columns"].setdefault(
+                column, {"files_with_column": 0, "blank": 0, "parsed": 0, "bad": 0,
+                         "files_with_bad": 0}
+            )
+            stats["files_with_column"] += 1
+            raw = frame[column].fillna("").astype(str).str.strip()
+            parsed = pd.to_datetime(raw, format=time_format, errors="coerce")
+            bad = (raw != "") & parsed.isna()
+            stats["blank"] += int((raw == "").sum())
+            stats["parsed"] += int(parsed.notna().sum())
+            stats["bad"] += int(bad.sum())
+            stats["files_with_bad"] += int(bad.any())
+            shapes[(kind, column)].update(name_shape(v) for v in raw[bad])
+    for kind, entry in report.items():
+        entry["chosen_column"] = _time_column(list(entry["columns"])) or "none found"
+        for column, stats in entry["columns"].items():
+            stats["bad_shapes"] = shapes[(kind, column)].most_common(n_shapes)
+    return dict(sorted(report.items()))

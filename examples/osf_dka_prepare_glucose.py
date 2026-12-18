@@ -19,6 +19,7 @@ import argparse
 
 from pyhealth.datasets.osf_dka_glucose import (
     build_patient_map,
+    check_glooko_times,
     diagnose_sources,
     prepare_osf_glucose,
 )
@@ -37,7 +38,25 @@ def main() -> None:
         action="store_true",
         help="Report name shapes and partial-match counts, then stop. Prints no names.",
     )
+    parser.add_argument(
+        "--check-times",
+        action="store_true",
+        help="Check that Glooko time columns parse as YYYY-MM-DD HH:MM, then stop.",
+    )
     args = parser.parse_args()
+
+    if args.check_times:
+        for kind, entry in check_glooko_times(args.glooko_root).items():
+            print(f"{kind}: {entry['files']} files ({entry['files_empty']} empty, "
+                  f"{entry['files_failed']} unreadable), {entry['rows']} rows, "
+                  f"time column used: {entry['chosen_column']}")
+            for column, stats in entry["columns"].items():
+                print(f"  {column}: in {stats['files_with_column']} files, "
+                      f"{stats['parsed']} parsed, {stats['blank']} blank, {stats['bad']} bad "
+                      f"(in {stats['files_with_bad']} files)")
+                for shape, n in stats["bad_shapes"]:
+                    print(f"    unparsed shape {shape!r}: {n}")
+        return
 
     if args.diagnose:
         report = diagnose_sources(args.osf_root, args.dexcom_dir, args.glooko_root)
