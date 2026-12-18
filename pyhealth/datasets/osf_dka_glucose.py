@@ -34,6 +34,9 @@ DEXCOM_EVENTS = "dexcom_events.csv"
 
 DEXCOM_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
 GLOOKO_TIME_FORMAT = "%Y-%m-%d %H:%M"
+# Also accepted, then rewritten as GLOOKO_TIME_FORMAT. One bg export on the
+# cluster used US month/day/two-digit-year times.
+GLOOKO_FALLBACK_FORMATS = ("%m/%d/%y %H:%M", "%m/%d/%Y %H:%M")
 GLUCOSE_CONFIG = "osf_dka_glucose.yaml"
 
 # Formats tried for birth dates, in OSF tables and Dexcom info rows.
@@ -597,6 +600,28 @@ def _read_dexcom(path: str) -> Tuple[pd.DataFrame, int]:
     return df, bad
 
 
+def parse_glooko_times(raw: pd.Series) -> Tuple[pd.Series, pd.Series]:
+    """Parses Glooko times as ``YYYY-MM-DD HH:MM``, then the fallback formats.
+
+    Args:
+        raw: Stripped time strings.
+
+    Returns:
+        The parsed times (NaT where nothing matched), and a mask of the
+        values that only a fallback format parsed.
+    """
+    parsed = pd.to_datetime(raw, format=GLOOKO_TIME_FORMAT, errors="coerce")
+    fallback = pd.Series(False, index=raw.index)
+    for fmt in GLOOKO_FALLBACK_FORMATS:
+        missing = parsed.isna() & (raw != "")
+        if not missing.any():
+            break
+        again = pd.to_datetime(raw[missing], format=fmt, errors="coerce")
+        parsed = parsed.where(~missing, again.reindex(raw.index))
+        fallback |= missing & parsed.notna()
+    return parsed, fallback
+
+
 def _time_column(columns: List[str]) -> Optional[str]:
     """The first column named like a timestamp, then a time, then a date."""
     for word in ("timestamp", "time", "date"):
@@ -649,8 +674,9 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
     Rows repeated across a patient's files (overlapping exports or
     intervals) are kept once. In each Glooko kind, the first column whose
     name contains ``timestamp`` (else ``time``, else ``date``) is the event
-    time; rows where it is blank or not ``YYYY-MM-DD HH:MM`` are dropped and
-    counted.
+    time. It is read as ``YYYY-MM-DD HH:MM``, else ``M/D/YY H:MM`` or
+    ``M/D/YYYY H:MM``, and written as ``YYYY-MM-DD HH:MM``; rows where it is
+    blank or matches none of these are dropped and counted.
 
     Args:
         out_dir: Directory holding ``patient_map.csv``; outputs go here too.
@@ -717,6 +743,7 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
         kinds[kind] = (data_columns, time_col)
         counts[f"glooko_{kind}_time_column"] = time_col or "none found"
         counts[f"glooko_{kind}_missing_time"] += 0
+        counts[f"glooko_{kind}_fallback_time"] += 0
         counts[f"glooko_{kind}_bad_time"] += 0
         output = _CsvOutput(
             out / f"glooko_{kind}.csv",
@@ -747,7 +774,8 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
                 merged = pd.concat(frames, ignore_index=True).assign(pat_mrn_id=mrn)
                 if time_col and time_col in merged:
                     raw = merged[time_col].fillna("").astype(str).str.strip()
-                    parsed = pd.to_datetime(raw, format=GLOOKO_TIME_FORMAT, errors="coerce")
+                    parsed, fallback = parse_glooko_times(raw)
+                    counts[f"glooko_{kind}_fallback_time"] += int(fallback.sum())
                     counts[f"glooko_{kind}_missing_time"] += int((raw == "").sum())
                     counts[f"glooko_{kind}_bad_time"] += int(((raw != "") & parsed.isna()).sum())
                     keep = parsed.notna()
@@ -776,26 +804,26 @@ def _glooko_files(glooko_root: str) -> Iterable[Path]:
 
 
 def check_glooko_times(
-    glooko_root: str, time_format: str = GLOOKO_TIME_FORMAT, n_shapes: int = 5
+    glooko_root: str, n_shapes: int = 5
 ) -> Dict[str, Dict[str, object]]:
     """Checks whether Glooko time columns parse, without showing any values.
 
     Reads every CSV in every Glooko patient folder. For each file kind and
     each column whose name contains ``time`` or ``date``, counts blank,
-    parsed and unparsed values, and the files where any value didn't parse.
+    parsed values (and how many only a fallback format parsed, see
+    :func:`parse_glooko_times`), unparsed values, and the files with any.
     Unparsed values are summarised by :func:`name_shape` only (digits as 9,
     letters as ``a``), never shown.
 
     Args:
         glooko_root: Directory holding the Glooko patient folders.
-        time_format: Expected format. Defaults to ``YYYY-MM-DD HH:MM``.
         n_shapes: How many of the most common unparsed shapes to report.
 
     Returns:
         ``{kind: {...}}`` with ``files``, ``files_empty``, ``files_failed``,
         ``rows``, ``chosen_column`` (what :func:`prepare_osf_glucose` will
-        use), and per time-like column its ``blank``, ``parsed``, ``bad``,
-        ``files_with_bad`` and ``bad_shapes``.
+        use), and per time-like column its ``blank``, ``parsed``,
+        ``parsed_fallback``, ``bad``, ``files_with_bad`` and ``bad_shapes``.
     """
     report: Dict[str, Dict[str, object]] = {}
     shapes: Dict[Tuple[str, str], Counter] = defaultdict(Counter)
@@ -826,13 +854,14 @@ def check_glooko_times(
             if "time" not in column and "date" not in column:
                 continue
             stats = entry["columns"].setdefault(
-                column, {"files_with_column": 0, "blank": 0, "parsed": 0, "bad": 0,
-                         "files_with_bad": 0}
+                column, {"files_with_column": 0, "blank": 0, "parsed": 0,
+                         "parsed_fallback": 0, "bad": 0, "files_with_bad": 0}
             )
             stats["files_with_column"] += 1
             raw = frame[column].fillna("").astype(str).str.strip()
-            parsed = pd.to_datetime(raw, format=time_format, errors="coerce")
+            parsed, fallback = parse_glooko_times(raw)
             bad = (raw != "") & parsed.isna()
+            stats["parsed_fallback"] += int(fallback.sum())
             stats["blank"] += int((raw == "").sum())
             stats["parsed"] += int(parsed.notna().sum())
             stats["bad"] += int(bad.sum())

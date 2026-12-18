@@ -52,7 +52,8 @@ def main() -> None:
                   f"time column used: {entry['chosen_column']}")
             for column, stats in entry["columns"].items():
                 print(f"  {column}: in {stats['files_with_column']} files, "
-                      f"{stats['parsed']} parsed, {stats['blank']} blank, {stats['bad']} bad "
+                      f"{stats['parsed']} parsed ({stats['parsed_fallback']} by fallback format), "
+                      f"{stats['blank']} blank, {stats['bad']} bad "
                       f"(in {stats['files_with_bad']} files)")
                 for shape, n in stats["bad_shapes"]:
                     print(f"    unparsed shape {shape!r}: {n}")

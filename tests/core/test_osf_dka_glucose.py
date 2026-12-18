@@ -93,7 +93,8 @@ def layout(tmp_path_factory):
     smith = glooko / "'John Smith'" / "01.01.2024-03.31.2024"
     _write_csv(smith / "cgm_data.csv", ["Timestamp", "CGM Glucose Value (mg/dl)"],
                [["2024-01-01 00:00", "110"], ["2024-01-01 00:05", "115"],
-                ["01/02/2024 00:10", "120"], ["", "121"]], title="John Smith")
+                ["1/2/24 0:10", "120"], ["", "121"], ["garbage 12", "122"]],
+               title="John Smith")
     _write_csv(smith / "Insulin data" / "bolus_data.csv", ["Timestamp", "Insulin Delivered (U)"],
                [["2024-01-01 07:00", "4"]], title="John Smith")
     (smith / "carbs_data.csv").write_text("John Smith\n")  # title only, no header
@@ -242,7 +243,10 @@ class TestPrepare:
             "pat_mrn_id", "glooko_timestamp", "cgm_glucose_value_mg_dl", "serial_number",
             "interval_start", "interval_end",
         ]
-        assert counts["glooko_cgm_rows"] == 4  # 2 for M2, 2 for M3 after de-duplication
+        assert counts["glooko_cgm_rows"] == 5  # 3 for M2, 2 for M3 after de-duplication
+        assert counts["glooko_cgm_fallback_time"] == 1
+        m2_times = sorted(cgm.loc[cgm["pat_mrn_id"] == "M2", "glooko_timestamp"])
+        assert m2_times == ["2024-01-01 00:00", "2024-01-01 00:05", "2024-01-02 00:10"]
         assert counts["glooko_cgm_time_column"] == "glooko_timestamp"
         assert counts["glooko_cgm_bad_time"] == 1
         assert counts["glooko_cgm_missing_time"] == 1
@@ -319,8 +323,9 @@ class TestCheckGlookoTimes:
         assert cgm["files"] == 3
         assert cgm["chosen_column"] == "glooko_timestamp"
         stats = cgm["columns"]["glooko_timestamp"]
-        assert (stats["parsed"], stats["blank"], stats["bad"]) == (5, 1, 1)
+        assert (stats["parsed"], stats["blank"], stats["bad"]) == (6, 1, 1)
+        assert stats["parsed_fallback"] == 1
         assert stats["files_with_bad"] == 1
-        assert stats["bad_shapes"] == [("99/99/9999 99:99", 1)]
+        assert stats["bad_shapes"] == [("a 99", 1)]
         assert report["carbs"]["files_empty"] == 1
-        assert "01/02/2024" not in repr(report)
+        assert "garbage" not in repr(report)
