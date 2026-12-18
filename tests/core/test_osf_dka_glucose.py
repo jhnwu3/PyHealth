@@ -113,6 +113,7 @@ class TestNameKeys:
         assert osf_name_keys("DOE,JANE A") == {("DOE", "JANE")}
         assert osf_name_keys("SMITH JR,JOHN") == {("SMITHJR", "JOHN"), ("SMITH", "JOHN")}
         assert osf_name_keys("O'BRIEN-KELLY,ANN") == {("OBRIENKELLY", "ANN")}
+        assert osf_name_keys("SMITH,MARY-ANN") == {("SMITH", "MARYANN"), ("SMITH", "MARY")}
         assert osf_name_keys("NO COMMA") == set()
         assert osf_name_keys(None) == set()
 
@@ -120,11 +121,36 @@ class TestNameKeys:
         keys = dexcom_name_keys("Clarity_Export_00001_Garcia_Lopez_Maria_2024_01_03_142204.csv")
         assert ("GARCIALOPEZ", "MARIA") in keys
         assert dexcom_name_keys("other.csv") == set()
+        # Dashed dates, and a number between the name and the date.
+        assert ("DOE", "JANE") in dexcom_name_keys(
+            "Clarity_Export_00001_Doe_Jane_2024-01-03_142204.csv"
+        )
+        assert ("DOE", "JANE") in dexcom_name_keys(
+            "Clarity_Export_00001_Doe_Jane_19900101_2024-01-03_142204.csv"
+        )
+        assert ("OBRIEN", "MARY") in dexcom_name_keys(
+            "Clarity_Export_00001_O'Brien_Mary-Ann_2024-01-03_142204.csv"
+        )
 
     def test_glooko_folder(self):
         assert ("SMITH", "JOHN") in glooko_name_keys("'John Smith'")
         assert ("GARCIALOPEZ", "MARIA") in glooko_name_keys("'Maria Garcia Lopez'")
         assert ("SMITH", "JOHN") in glooko_name_keys("\"John Q Smith Jr\"")
+        assert ("SMITH", "MARY") in glooko_name_keys("Mary-Ann Smith")
+        assert ("SMITH", "MARYANN") in glooko_name_keys("Mary-Ann Smith")
+
+    def test_interval_folder_names(self):
+        from pyhealth.datasets.osf_dka_glucose import _INTERVAL, _iso
+
+        for name, start, end in [
+            ("01.02.2024-03.04.2024", "2024-01-02", "2024-03-04"),
+            ("1.02.2024-03.04.2024", "2024-01-02", "2024-03-04"),
+            ("01.2.2024-03.04.2024", "2024-01-02", "2024-03-04"),
+            ("01.02.2024.03.04.2024", "2024-01-02", "2024-03-04"),
+        ]:
+            m = _INTERVAL.match(name)
+            assert m, name
+            assert (_iso(*m.groups()[:3]), _iso(*m.groups()[3:])) == (start, end)
 
     def test_glooko_columns(self):
         assert glooko_columns(["Timestamp", "CGM Glucose Value (mg/dl)", "Value", "value"]) == [

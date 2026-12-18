@@ -51,9 +51,12 @@ DEXCOM_OUTPUT = ["pat_mrn_id", *DEXCOM_COLUMNS.values()]
 
 _NAME_SUFFIXES = {"JR", "SR", "II", "III", "IV"}
 _DEXCOM_FILE = re.compile(
-    r"^Clarity_Export_[^_]*_(?P<name>.+?)_\d{4}_\d{2}_\d{2}_\d+$", re.IGNORECASE
+    r"^Clarity_Export_[^_]*_(?P<name>.+?)_\d{4}[-_]\d{2}[-_]\d{2}_\d+$", re.IGNORECASE
 )
-_INTERVAL = re.compile(r"^(\d{2})\.(\d{2})\.(\d{4})-(\d{2})\.(\d{2})\.(\d{4})$")
+# MM.DD.YYYY-MM.DD.YYYY, also with one-digit months or days, or "." for "-".
+_INTERVAL = re.compile(
+    r"^(\d{1,2})\.(\d{1,2})\.(\d{4})\s*[-.]\s*(\d{1,2})\.(\d{1,2})\.(\d{4})$"
+)
 # Column names BaseDataset sets itself; a source column with one of these
 # names would be overwritten.
 _RESERVED = {"timestamp", "event_type", "patient_id"}
@@ -65,6 +68,11 @@ NameKey = Tuple[str, str]
 def _norm(text: str) -> str:
     """Upper-case letters only, so punctuation and spacing don't matter."""
     return re.sub(r"[^A-Z]", "", str(text).upper())
+
+
+def _first_names(token: str) -> Set[str]:
+    """A first name, plus its part before any hyphen (MARY-ANN -> MARY)."""
+    return {name for name in (_norm(token), _norm(token.split("-")[0])) if name}
 
 
 def osf_name_keys(pat_name: Optional[str]) -> Set[NameKey]:
@@ -79,11 +87,11 @@ def osf_name_keys(pat_name: Optional[str]) -> Set[NameKey]:
     firsts = rest.split()
     if not firsts:
         return set()
-    first = _norm(firsts[0])
-    keys = {(_norm(last), first)}
+    lasts = {_norm(last)}
     trimmed = [t for t in last.split() if _norm(t) not in _NAME_SUFFIXES]
     if trimmed:
-        keys.add((_norm("".join(trimmed)), first))
+        lasts.add(_norm("".join(trimmed)))
+    keys = {(surname, first) for surname in lasts for first in _first_names(firsts[0])}
     return {key for key in keys if key[0] and key[1]}
 
 
@@ -102,10 +110,11 @@ def dexcom_name_keys(path: str) -> Set[NameKey]:
     if not match:
         return set()
     keys = set()
-    tokens = [t for t in re.split(r"[_\s]+", match["name"]) if t]
+    # Some names are followed by a number (an ID or date); it isn't a name.
+    tokens = [t for t in re.split(r"[_\s]+", match["name"]) if t and not t.isdigit()]
     for variant in (tokens, _strip_suffixes(tokens)):
         for i in range(1, len(variant)):
-            keys.add((_norm("".join(variant[:i])), _norm(variant[i])))
+            keys.update((_norm("".join(variant[:i])), first) for first in _first_names(variant[i]))
     return {key for key in keys if key[0] and key[1]}
 
 
@@ -119,7 +128,7 @@ def glooko_name_keys(folder_name: str) -> Set[NameKey]:
     keys = set()
     for variant in (tokens, _strip_suffixes(tokens)):
         for i in range(1, len(variant)):
-            keys.add((_norm("".join(variant[i:])), _norm(variant[0])))
+            keys.update((_norm("".join(variant[i:])), first) for first in _first_names(variant[0]))
     return {key for key in keys if key[0] and key[1]}
 
 
@@ -160,7 +169,7 @@ def _match(keys: Set[NameKey], index: Dict[NameKey, Set[str]]) -> Set[str]:
 
 
 def _iso(month: str, day: str, year: str) -> str:
-    return f"{year}-{month}-{day}"
+    return f"{year}-{int(month):02d}-{int(day):02d}"
 
 
 def build_patient_map(
