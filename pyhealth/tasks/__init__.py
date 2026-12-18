@@ -120,6 +120,10 @@ from .physionet2012_stepwise_mortality import (
 )
 from .deid_ner import DeIDNERTask
 from .dka import DKAPredictionMIMIC4, T1DDKAPredictionMIMIC4
+from .dka_osf import (
+    DKAPredictionOSF as DKAPredictionOSF,
+    DKASanityCheckOSF as DKASanityCheckOSF,
+)
 # New exports must use the redundant `X as X` form: this module has no
 # __all__, and the PR lint gate flags F401 on newly added import lines.
 from .disease_progression_mimic4 import (

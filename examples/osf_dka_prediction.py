@@ -1,0 +1,117 @@
+"""DKA prediction on the OSF HealthCare extract.
+
+Runs on NCSA Nightingale, where the data is. Loads the extract, builds
+patient-level samples, prints the label distribution and, with ``--train``,
+trains an MLP and reports test metrics.
+
+The script prints only counts and metrics, never patient-level values. Small
+counts can still identify people, so check output before sharing it off
+Nightingale.
+
+Examples:
+    Label distribution only::
+
+        python examples/osf_dka_prediction.py \\
+            --root /projects/<group>/RITM0187468_DKA_CSV \\
+            --cache-dir /projects/<group>/pyhealth_cache \\
+            --task sanity
+
+    Train and evaluate::
+
+        python examples/osf_dka_prediction.py \\
+            --root /projects/<group>/RITM0187468_DKA_CSV \\
+            --cache-dir /projects/<group>/pyhealth_cache \\
+            --train --epochs 20
+"""
+
+import argparse
+from collections import Counter
+
+import torch
+
+from pyhealth.datasets import OSFDKADataset, PatientSplit, get_dataloader
+from pyhealth.models import MLP
+from pyhealth.tasks import DKAPredictionOSF, DKASanityCheckOSF
+from pyhealth.trainer import Trainer
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--root", required=True, help="Directory of the OSF DKA CSV files.")
+    parser.add_argument(
+        "--cache-dir",
+        required=True,
+        help="Cache directory inside protected project storage.",
+    )
+    parser.add_argument("--config-path", default=None, help="Optional YAML config override.")
+    parser.add_argument("--task", choices=["prediction", "sanity"], default="prediction")
+    parser.add_argument("--train", action="store_true", help="Train and evaluate an MLP.")
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--dev", action="store_true", help="Use the first 1000 patients only.")
+    return parser.parse_args()
+
+
+def print_labels(name: str, dataset) -> None:
+    counts = Counter(int(sample["label"].item()) for sample in dataset)
+    total = sum(counts.values())
+    print(f"{name}: {total} samples")
+    for label in (0, 1):
+        share = 100 * counts[label] / total if total else 0.0
+        print(f"  label {label}: {counts[label]} ({share:.1f}%)")
+
+
+def main() -> None:
+    args = parse_args()
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+    dataset = OSFDKADataset(
+        root=args.root,
+        config_path=args.config_path,
+        cache_dir=args.cache_dir,
+        num_workers=args.num_workers,
+        dev=args.dev,
+    )
+
+    if args.task == "sanity":
+        print_labels("All patients", dataset.set_task(DKASanityCheckOSF()))
+        return
+
+    task = DKAPredictionOSF()
+    if not args.train:
+        print_labels("Included patients", dataset.set_task(task))
+        return
+
+    # Processors are fitted on the training patients only.
+    train, val, test = dataset.set_task(
+        task, split=PatientSplit(ratios=(0.8, 0.1, 0.1), seed=args.seed)
+    )
+    for name, part in (("Train", train), ("Validation", val), ("Test", test)):
+        print_labels(name, part)
+
+    model = MLP(dataset=train)
+    trainer = Trainer(
+        model=model,
+        device=device,
+        metrics=["pr_auc", "roc_auc", "accuracy", "f1"],
+    )
+    trainer.train(
+        train_dataloader=get_dataloader(train, batch_size=args.batch_size, shuffle=True),
+        val_dataloader=get_dataloader(val, batch_size=args.batch_size, shuffle=False),
+        epochs=args.epochs,
+        monitor="roc_auc",
+        optimizer_params={"lr": args.lr},
+    )
+    results = trainer.evaluate(
+        get_dataloader(test, batch_size=args.batch_size, shuffle=False)
+    )
+    print("Test results:")
+    for metric, value in results.items():
+        print(f"  {metric}: {value:.4f}")
+
+
+if __name__ == "__main__":
+    main()

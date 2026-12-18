@@ -1,0 +1,169 @@
+# OSF HealthCare DKA extract (request RITM0187468), CSV export.
+# Lists file and column names only. The data is protected health information
+# and stays on NCSA Nightingale.
+version: "1.0.0"
+tables:
+  ritm0187468_depressionsuicide_dka:
+    file_path: "RITM0187468_DepressionSuicide_DKA.csv"
+    patient_id: "pat_mrn_id"
+    timestamp: null
+    attributes:
+      - "pat_mrn_id"
+      - "birth_date"
+      - "depressiondx"
+      - "depressionflg"
+      - "suicideflg"
+      - "suicidedx"
+
+  ritm0187468_mychart_dka:
+    file_path: "RITM0187468_MyChart_DKA.csv"
+    patient_id: "pat_mrn_id"
+    timestamp: null
+    attributes:
+      - "pat_name"
+      - "birth_date"
+      - "mychartpt"
+
+  ritm0187468_wellnessvisit_dka:
+    file_path: "RITM0187468_WellnessVisit_DKA.csv"
+    patient_id: "pat_mrn_id"
+    timestamp: null
+    attributes:
+      - "pat_mrn_id"
+      - "birth_date"
+      - "pat_name"
+      - "well"
+
+  ritm0187468_json2_officevisit:
+    file_path: "RITM0187468_json2_OfficeVisit.csv"
+    patient_id: "pat_mrn_id"
+    timestamp: null
+    attributes:
+      - "pat_mrn_id"
+      - "birth_date"
+      - "pat_name"
+      - "zde"
+
+  ritm0187468_json3a_dx_hx_revised:
+    file_path: "RITM0187468_json3a_Dx_Hx_Revised.csv"
+    patient_id: "pat_mrn_id"
+    timestamp: "first_dx_date"
+    attributes:
+      - "pat_enc_csn_id"
+      - "pat_mrn_id"
+      - "pat_name"
+      - "birth_date"
+      - "gender"
+      - "ageatencounter"
+      - "dx_name"
+      - "current_icd10_list"
+      - "first_dx_date"
+      - "weight"
+      - "height_cm"
+      - "bmi_calc"
+
+  ritm0187468_json4a_social_hx_revised:
+    file_path: "RITM0187468_json4a_Social_Hx_Revised.csv"
+    patient_id: "pat_mrn_id"
+    timestamp: null
+    attributes:
+      - "pat_enc_csn_id"
+      - "pat_mrn_id"
+      - "pat_name"
+      - "birth_date"
+      - "gender"
+      - "ageatencounter"
+      - "contact_date"
+      - "smoking_frequency"
+      - "is_tobacco_user"
+      - "tobacco_comment"
+      - "weight"
+      - "height_cm"
+      - "bmi_calc"
+      - "illicit_drug_freq"
+      - "tobacco_pak_per_dy"
+      - "tobacco_used_years"
+      - "tobacco_pck_yrs_old"
+      - "tobacco_cur_ppd"
+      - "smoking_quit_date"
+      - "alcohol_comment"
+      - "illicit_drug_cmt"
+      - "alcohol_frequency"
+      - "smoking_start_date"
+      - "alcohol_binge"
+
+  ritm0187468_json5a_meds_revised:
+    file_path: "RITM0187468_json5a_Meds_Revised.csv"
+    patient_id: "pat_mrn_id"
+    timestamp: null
+    attributes:
+      - "pat_enc_csn_id"
+      - "pat_mrn_id"
+      - "pat_name"
+      - "ageatencounter"
+      - "name"
+      - "order_dose"
+      - "order_unit"
+      - "order_route"
+      - "order_freq"
+
+  ritm0187468_json6_labs:
+    file_path: "RITM0187468_json6_Labs.csv"
+    patient_id: "pat_mrn_id"
+    timestamp: null
+    attributes:
+      - "pat_mrn_id"
+      - "birth_date"
+      - "pat_name"
+      - "phcsn"
+      - "phlabnm"
+      - "phvalue"
+      - "phresultdt"
+      - "a1clabnm"
+      - "a1ccsn"
+      - "a1cvalue"
+      - "a1cresultdt"
+      - "a1cordid"
+      - "rown"
+      - "cpeplabnm"
+      - "cpepcsn"
+      - "cpepvalue"
+      - "cpepresultdt"
+      - "cpepordid"
+
+  ritm0187468_json7_basepop_with_race_eth:
+    file_path: "RITM0187468_json7_BasePop_With_Race_Eth.csv"
+    patient_id: "pat_mrn_id"
+    timestamp: null
+    attributes:
+      - "pat_enc_csn_id"
+      - "pat_name"
+      - "birth_date"
+      - "pt_race"
+      - "ethnicity"
+      - "pat_mrn_id"
+      - "enctype"
+      - "inpatient_data_id"
+      - "contact_date"
+      - "zipcode"
+      - "ptlanguage"
+      - "ageatencounter"
+      - "gender"
+      - "dx_name"
+      - "dxcd"
+      - "payor_name"
+      - "instype"
+      - "weight"
+      - "height"
+      - "bmi"
+      - "hspwt"
+      - "hspwtdtts"
+      - "height_cm"
+      - "htdtts"
+      - "bmi_calc"
+      - "hosp_admsn_time"
+      - "hosp_dischrg_time"
+      - "hspadmitdt"
+      - "hspdcdt"
+      - "cfdx"
+      - "cfflg"
