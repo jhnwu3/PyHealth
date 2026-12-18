@@ -28,7 +28,10 @@ class OSFDKADataset(BaseDataset):
             history, labs and the base population.
         dataset_name: Name of the dataset. Defaults to ``"osf_dka"``.
         config_path: Path to a YAML config describing the tables. Defaults to
-            the bundled ``configs/osf_dka.yaml``.
+            ``<root>/glucose/osf_dka_glucose.yaml`` if
+            :func:`~pyhealth.datasets.osf_dka_glucose.prepare_osf_glucose` has
+            written it (adding the Dexcom and Glooko tables), else the
+            bundled ``configs/osf_dka.yaml``.
         **kwargs: Passed to :class:`~pyhealth.datasets.BaseDataset`, e.g.
             ``cache_dir``, ``num_workers`` and ``dev``. Pass ``cache_dir``
             inside your project's protected storage: the cache holds
@@ -58,8 +61,14 @@ class OSFDKADataset(BaseDataset):
         **kwargs,
     ) -> None:
         if config_path is None:
-            logger.info("No config path provided, using default config")
-            config_path = str(Path(__file__).parent / "configs" / "osf_dka.yaml")
+            # prepare_osf_glucose writes a config that adds the glucose tables.
+            prepared = Path(root) / "glucose" / "osf_dka_glucose.yaml"
+            if prepared.exists():
+                logger.info("Using the prepared glucose config in <root>/glucose")
+                config_path = str(prepared)
+            else:
+                logger.info("No config path provided, using default config")
+                config_path = str(Path(__file__).parent / "configs" / "osf_dka.yaml")
         super().__init__(
             root=root,
             tables=list(tables) if tables is not None else list(self.DEFAULT_TABLES),

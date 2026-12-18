@@ -17,6 +17,7 @@ review CSVs next to the outputs, for checking on the cluster.
 import csv
 import os
 import re
+from datetime import date, datetime
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
@@ -32,6 +33,15 @@ PREPARE_REVIEW = "prepare_review.csv"
 DEXCOM_EVENTS = "dexcom_events.csv"
 
 DEXCOM_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
+GLOOKO_TIME_FORMAT = "%Y-%m-%d %H:%M"
+GLUCOSE_CONFIG = "osf_dka_glucose.yaml"
+
+# Formats tried for birth dates, in OSF tables and Dexcom info rows.
+_DATE_FORMATS = (
+    "%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S.%f",
+    "%m/%d/%Y", "%m/%d/%Y %H:%M", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %I:%M:%S %p",
+    "%Y%m%d",
+)
 
 # Dexcom Clarity header (text before any "(") -> output column. Columns not
 # listed are dropped: Index, Patient Info (names, birth date), Device Info,
@@ -164,12 +174,95 @@ def _osf_name_index(osf_root: Path, config_path: Path) -> Dict[NameKey, Set[str]
     return index
 
 
+def parse_date(value: Optional[str]) -> Optional[date]:
+    """Parses a date in one of the common formats, or returns None."""
+    text = str(value or "").strip()
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _osf_birth_dates(osf_root: Path, config_path: Path) -> Dict[str, Set[date]]:
+    """Maps MRN to the birth dates recorded for it in any OSF table."""
+    tables = yaml.safe_load(config_path.read_text())["tables"]
+    births: Dict[str, Set[date]] = defaultdict(set)
+    for cfg in tables.values():
+        if "birth_date" not in cfg.get("attributes", []) or not cfg.get("patient_id"):
+            continue
+        path = osf_root / cfg["file_path"]
+        if not path.exists():
+            continue
+        header = pd.read_csv(path, nrows=0).columns
+        dob_col = _find_column(header, "birth_date")
+        mrn_col = _find_column(header, cfg["patient_id"])
+        if dob_col is None or mrn_col is None:
+            continue
+        pairs = pd.read_csv(
+            path, usecols=[dob_col, mrn_col], dtype=str, keep_default_na=False
+        ).drop_duplicates()
+        for dob, mrn in zip(pairs[dob_col], pairs[mrn_col]):
+            parsed = parse_date(dob)
+            if mrn.strip() and parsed:
+                births[mrn.strip()].add(parsed)
+    return births
+
+
+def dexcom_birth_date(path: str) -> Optional[date]:
+    """The birth date in a Clarity export's ``DateOfBirth`` info row, if any."""
+    head = pd.read_csv(path, nrows=50, dtype=str, keep_default_na=False,
+                       encoding="utf-8-sig", encoding_errors="replace")
+    kind_col = next((c for c in head.columns if c.split("(")[0].strip().lower() == "event type"), None)
+    info_col = next((c for c in head.columns if c.split("(")[0].strip().lower() == "patient info"), None)
+    if kind_col is None or info_col is None:
+        return None
+    for kind, info in zip(head[kind_col], head[info_col]):
+        if re.sub(r"[^a-z]", "", kind.lower()) == "dateofbirth":
+            return parse_date(info)
+    return None
+
+
 def _match(keys: Set[NameKey], index: Dict[NameKey, Set[str]]) -> Set[str]:
     return set().union(*(index.get(key, set()) for key in keys))
 
 
 def _iso(month: str, day: str, year: str) -> str:
     return f"{year}-{int(month):02d}-{int(day):02d}"
+
+
+def _resolve_dexcom(
+    mrns: Set[str],
+    keys: Set[NameKey],
+    dob: Optional[date],
+    births: Dict[str, Set[date]],
+    by_last: Dict[str, Set[str]],
+) -> Tuple[Optional[str], str]:
+    """Picks the MRN for a Dexcom file from its name matches and birth date.
+
+    Returns the MRN (or None) and a status: ``matched_dob_agrees``,
+    ``matched_dob_unchecked`` (no birth date on one side),
+    ``matched_by_dob`` (birth date picked one of several name matches),
+    ``matched_by_last_name_and_dob`` (first name differs), or, with no MRN,
+    ``dob_mismatch``, ``ambiguous`` or ``unmatched``.
+    """
+    if len(mrns) == 1:
+        mrn = next(iter(mrns))
+        if dob is None or not births.get(mrn):
+            return mrn, "matched_dob_unchecked"
+        return (mrn, "matched_dob_agrees") if dob in births[mrn] else (None, "dob_mismatch")
+    if mrns:
+        same = {m for m in mrns if dob is not None and dob in births.get(m, set())}
+        return (next(iter(same)), "matched_by_dob") if len(same) == 1 else (None, "ambiguous")
+    if dob is not None:
+        same = {
+            m for last, _ in keys for m in by_last.get(last, set())
+            if dob in births.get(m, set())
+        }
+        if len(same) == 1:
+            return next(iter(same)), "matched_by_last_name_and_dob"
+    return None, "unmatched"
 
 
 def build_patient_map(
@@ -188,7 +281,14 @@ def build_patient_map(
       interval_end``, one row per Dexcom file or Glooko interval folder
       matched to exactly one MRN.
     - ``patient_map_review.csv``: files and folders whose name matched no MRN
-      or several, for checking by hand.
+      or several, or whose Dexcom birth date contradicts the OSF one, for
+      checking by hand.
+
+    Dexcom exports carry a birth date, which is checked against
+    ``birth_date`` in the OSF tables. A contradiction keeps the file out of
+    the map; a birth date also picks between several name matches, and
+    rescues a file whose first name doesn't match when last name and birth
+    date identify exactly one patient. Each outcome is counted separately.
 
     Both files hold paths, and paths contain names: keep ``out_dir`` in
     protected project storage.
@@ -210,7 +310,8 @@ def build_patient_map(
     osf = Path(osf_root)
     out = Path(out_dir) if out_dir else osf / GLUCOSE_DIR
     out.mkdir(parents=True, exist_ok=True)
-    index = _osf_name_index(osf, Path(config_path) if config_path else DEFAULT_CONFIG)
+    config = Path(config_path) if config_path else DEFAULT_CONFIG
+    index = _osf_name_index(osf, config)
     counts: Dict[str, int] = {
         "osf_name_keys": len(index),
         "osf_patients_with_names": len(set().union(*index.values())) if index else 0,
@@ -230,13 +331,29 @@ def build_patient_map(
         return next(iter(mrns))
 
     if dexcom_dir:
+        births = _osf_birth_dates(osf, config)
+        by_last: Dict[str, Set[str]] = defaultdict(set)
+        for (last, _), mrns in index.items():
+            by_last[last] |= mrns
         files = sorted(p for p in Path(dexcom_dir).glob("*.csv") if p.is_file())
         counts["dexcom_files"] = len(files)
         for path in files:
-            mrn = resolve("dexcom", path, dexcom_name_keys(str(path)))
+            keys = dexcom_name_keys(str(path))
+            try:
+                dob = dexcom_birth_date(str(path))
+            except Exception:  # noqa: BLE001 - an unreadable file just has no DOB
+                dob = None
+            counts["dexcom_files_with_dob"] = counts.get("dexcom_files_with_dob", 0) + (dob is not None)
+            name_mrns = _match(keys, index)
+            mrn, status = _resolve_dexcom(name_mrns, keys, dob, births, by_last)
+            counts[f"dexcom_{status}"] = counts.get(f"dexcom_{status}", 0) + 1
             if mrn:
+                counts["dexcom_matched"] = counts.get("dexcom_matched", 0) + 1
                 rows.append({"pat_mrn_id": mrn, "source": "dexcom", "path": str(path),
                              "interval_start": "", "interval_end": ""})
+            else:
+                review.append({"source": "dexcom", "path": str(path), "status": status,
+                               "n_mrns": len(name_mrns)})
 
     if glooko_root:
         folders = 0
@@ -480,7 +597,40 @@ def _read_dexcom(path: str) -> Tuple[pd.DataFrame, int]:
     return df, bad
 
 
-def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str, int]:
+def _time_column(columns: List[str]) -> Optional[str]:
+    """The first column named like a timestamp, then a time, then a date."""
+    for word in ("timestamp", "time", "date"):
+        for column in columns:
+            if word in column:
+                return column
+    return None
+
+
+def _write_glucose_config(
+    out: Path, kinds: Dict[str, Tuple[List[str], Optional[str]]]
+) -> Path:
+    """Writes the OSF config plus one table per prepared Glooko kind."""
+    config = yaml.safe_load(DEFAULT_CONFIG.read_text())
+    config["tables"]["dexcom_events"]["file_path"] = f"{out.name}/{DEXCOM_EVENTS}"
+    for kind, (columns, time_col) in sorted(kinds.items()):
+        config["tables"][f"glooko_{kind}"] = {
+            "file_path": f"{out.name}/glooko_{kind}.csv",
+            "patient_id": "pat_mrn_id",
+            "timestamp": time_col,
+            "timestamp_format": GLOOKO_TIME_FORMAT if time_col else None,
+            "attributes": [c for c in columns if c != time_col]
+            + ["interval_start", "interval_end"],
+        }
+    path = out / GLUCOSE_CONFIG
+    path.write_text(
+        "# Written by pyhealth.datasets.osf_dka_glucose.prepare_osf_glucose.\n"
+        "# The OSF config plus the prepared Dexcom and Glooko tables. Column names only.\n"
+        + yaml.safe_dump(config, sort_keys=False)
+    )
+    return path
+
+
+def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str, object]:
     """Flattens the mapped Dexcom and Glooko files into MRN-keyed CSVs.
 
     Writes to ``out_dir``:
@@ -492,16 +642,23 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
       their columns, plus ``interval_start`` and ``interval_end``.
     - ``prepare_review.csv``: files that could not be read, with the error
       type only.
+    - ``osf_dka_glucose.yaml``: the OSF config plus a table for Dexcom and
+      for each Glooko kind. :class:`OSFDKADataset` uses it automatically
+      when it exists under ``<root>/glucose``.
 
     Rows repeated across a patient's files (overlapping exports or
-    intervals) are kept once.
+    intervals) are kept once. In each Glooko kind, the first column whose
+    name contains ``timestamp`` (else ``time``, else ``date``) is the event
+    time; rows where it is blank or not ``YYYY-MM-DD HH:MM`` are dropped and
+    counted.
 
     Args:
         out_dir: Directory holding ``patient_map.csv``; outputs go here too.
         map_csv: Patient map. Defaults to ``<out_dir>/patient_map.csv``.
 
     Returns:
-        Counts only: files read and failed, rows written per output.
+        Counts only (files read and failed, rows written and dropped per
+        output), the time column chosen per Glooko kind, and the config path.
     """
     out = Path(out_dir)
     patient_map = pd.read_csv(map_csv or out / PATIENT_MAP, dtype=str, keep_default_na=False)
@@ -553,8 +710,14 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
             kind_columns[kind].extend(c for c in columns if c not in kind_columns[kind])
 
     # Glooko pass 2: write each kind, one patient at a time.
+    kinds: Dict[str, Tuple[List[str], Optional[str]]] = {}
     for kind in sorted(files):
         data_columns = kind_columns[kind]
+        time_col = _time_column(data_columns)
+        kinds[kind] = (data_columns, time_col)
+        counts[f"glooko_{kind}_time_column"] = time_col or "none found"
+        counts[f"glooko_{kind}_missing_time"] += 0
+        counts[f"glooko_{kind}_bad_time"] += 0
         output = _CsvOutput(
             out / f"glooko_{kind}.csv",
             ["pat_mrn_id", *data_columns, "interval_start", "interval_end"],
@@ -582,6 +745,14 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
                 frames.append(frame.assign(interval_start=start, interval_end=end))
             if frames:
                 merged = pd.concat(frames, ignore_index=True).assign(pat_mrn_id=mrn)
+                if time_col and time_col in merged:
+                    raw = merged[time_col].fillna("").astype(str).str.strip()
+                    parsed = pd.to_datetime(raw, format=GLOOKO_TIME_FORMAT, errors="coerce")
+                    counts[f"glooko_{kind}_missing_time"] += int((raw == "").sum())
+                    counts[f"glooko_{kind}_bad_time"] += int(((raw != "") & parsed.isna()).sum())
+                    keep = parsed.notna()
+                    merged = merged[keep].copy()
+                    merged[time_col] = parsed[keep].dt.strftime(GLOOKO_TIME_FORMAT)
                 before = len(merged)
                 merged = merged.drop_duplicates(
                     subset=["pat_mrn_id", *[c for c in data_columns if c in merged]]
@@ -592,4 +763,5 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
         counts[f"glooko_{kind}_rows"] = output.rows
 
     pd.DataFrame(failures, columns=["path", "error"]).to_csv(out / PREPARE_REVIEW, index=False)
+    counts["glucose_config"] = str(_write_glucose_config(out, kinds))
     return dict(counts)
