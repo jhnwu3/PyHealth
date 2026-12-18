@@ -220,3 +220,62 @@ class TestDKASanityCheckOSF:
         samples = dataset.set_task(DKASanityCheckOSF())
         labels = {s["patient_id"]: int(s["label"].item()) for s in samples}
         assert labels == {"P1": 1, "P2": 1, "P3": 0, "P4": 0}
+
+
+class _Event:
+    def __init__(self, timestamp=None, **attrs):
+        self.timestamp = timestamp
+        self.__dict__.update(attrs)
+
+
+class _Patient:
+    def __init__(self, patient_id, events):
+        self.patient_id = patient_id
+        self.events = events
+
+    def get_events(self, event_type):
+        return self.events.get(event_type, [])
+
+
+class TestGlucoseFeatures:
+    def _patient(self, with_cgm: bool) -> _Patient:
+        t = datetime(2024, 1, 1, 8, 0)
+        events = {
+            "ritm0187468_json3a_dx_hx_revised": [
+                _Event(t, current_icd10_list="E10.10", ageatencounter="30")],
+            "ritm0187468_json6_labs_ph": [_Event(t, phvalue="7.1")],
+            "ritm0187468_json6_labs_a1c": [_Event(t, a1cvalue="9.0")],
+        }
+        if with_cgm:
+            events["dexcom_events"] = [
+                _Event(datetime(2024, 1, 1, 8, 0, 30), event_kind="EGV", glucose_mg_dl="300"),
+                _Event(datetime(2024, 1, 1, 9, 0), event_kind="EGV", glucose_mg_dl="Low"),
+                _Event(datetime(2024, 1, 1, 9, 5), event_kind="Insulin", glucose_mg_dl=""),
+            ]
+            events["glooko_cgm"] = [
+                _Event(datetime(2024, 1, 1, 8, 0), cgm_glucose_value_mg_dl="300"),  # same reading
+                _Event(datetime(2024, 1, 3, 8, 0), cgm_glucose_value_mg_dl="100"),
+            ]
+        return _Patient("G1", events)
+
+    def test_daily_cgm(self):
+        from pyhealth.tasks.dka_osf import daily_cgm
+
+        days, values = daily_cgm(self._patient(True))
+        assert days == [datetime(2024, 1, 1), datetime(2024, 1, 3)]
+        # Day 1: 300 (Dexcom and Glooko, counted once) and Low (40).
+        assert values[0].tolist() == [170.0, 40.0, 300.0, 0.5, 0.5]
+        assert values[1].tolist() == [100.0, 100.0, 100.0, 0.0, 0.0]
+        assert daily_cgm(self._patient(False)) is None
+
+    def test_task_with_glucose(self):
+        task = DKAPredictionOSF(glucose=True)
+        assert "cgm_daily" in task.input_schema
+        assert "dexcom_events" in task.tables() and "glooko_cgm" in task.tables()
+        sample = task(self._patient(True))[0]
+        assert sample["label"] == 1 and sample["cgm_daily"][1].shape == (2, 5)
+        assert sample["phvalue"][1][0, 0] == 7.1  # from the per-panel table
+        assert task(self._patient(False)) == []  # no CGM: excluded
+        plain = DKAPredictionOSF()
+        assert "cgm_daily" not in plain(self._patient(False))[0]
+        assert plain.tables() == OSFDKADataset.DEFAULT_TABLES

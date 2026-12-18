@@ -273,19 +273,32 @@ def _index_names(names: Dict[str, Set[str]]) -> Dict[NameKey, Set[str]]:
     return index
 
 
-def _osf_names(osf_root: Path, config_path: Path) -> Dict[str, Set[str]]:
-    """Maps MRN to its ``pat_name`` values, from every OSF table that has one."""
+def _osf_table_files(osf_root: Path, config_path: Path) -> List[Tuple[Path, str]]:
+    """Each existing OSF table file in the config, once, with its MRN column.
+
+    Glucose tables (under ``glucose/``) are skipped: they have no names.
+    """
     tables = yaml.safe_load(config_path.read_text())["tables"]
-    names: Dict[str, Set[str]] = defaultdict(set)
+    files: Dict[Path, str] = {}
     for cfg in tables.values():
-        if "pat_name" not in cfg.get("attributes", []) or not cfg.get("patient_id"):
-            continue
         path = osf_root / cfg["file_path"]
-        if not path.exists():
-            continue
+        if cfg.get("patient_id") and GLUCOSE_DIR not in Path(cfg["file_path"]).parts[:-1] \
+                and path.exists():
+            files.setdefault(path, cfg["patient_id"])
+    return sorted(files.items())
+
+
+def _osf_names(osf_root: Path, config_path: Path) -> Dict[str, Set[str]]:
+    """Maps MRN to its ``pat_name`` values, from every OSF table that has one.
+
+    Looks at each table file's header, not the config's attributes, which
+    leave ``pat_name`` out.
+    """
+    names: Dict[str, Set[str]] = defaultdict(set)
+    for path, patient_id in _osf_table_files(osf_root, config_path):
         header = pd.read_csv(path, nrows=0).columns
         name_col = _find_column(header, "pat_name")
-        mrn_col = _find_column(header, cfg["patient_id"])
+        mrn_col = _find_column(header, patient_id)
         if name_col is None or mrn_col is None:
             continue
         pairs = pd.read_csv(
@@ -310,17 +323,11 @@ def parse_date(value: Optional[str]) -> Optional[date]:
 
 def _osf_birth_dates(osf_root: Path, config_path: Path) -> Dict[str, Set[date]]:
     """Maps MRN to the birth dates recorded for it in any OSF table."""
-    tables = yaml.safe_load(config_path.read_text())["tables"]
     births: Dict[str, Set[date]] = defaultdict(set)
-    for cfg in tables.values():
-        if "birth_date" not in cfg.get("attributes", []) or not cfg.get("patient_id"):
-            continue
-        path = osf_root / cfg["file_path"]
-        if not path.exists():
-            continue
+    for path, patient_id in _osf_table_files(osf_root, config_path):
         header = pd.read_csv(path, nrows=0).columns
         dob_col = _find_column(header, "birth_date")
-        mrn_col = _find_column(header, cfg["patient_id"])
+        mrn_col = _find_column(header, patient_id)
         if dob_col is None or mrn_col is None:
             continue
         pairs = pd.read_csv(

@@ -76,9 +76,10 @@ class OSFDKADataset(BaseDataset):
 
     Args:
         root: Directory containing the OSF CSV files.
-        tables: Tables to load. Defaults to the four that
+        tables: Tables to load. Defaults to the ones
             :class:`~pyhealth.tasks.DKAPredictionOSF` reads: diagnoses, social
-            history, labs and the base population.
+            history, pH and A1C results, and the base population. Its
+            ``tables()`` method lists them, with the glucose tables if asked.
         dataset_name: Name of the dataset. Defaults to ``"osf_dka"``.
         config_path: A YAML config to use as is, skipping preparation.
             Defaults to the generated config in ``derived_dir``.
@@ -111,7 +112,8 @@ class OSFDKADataset(BaseDataset):
     DEFAULT_TABLES: List[str] = [
         "ritm0187468_json3a_dx_hx_revised",
         "ritm0187468_json4a_social_hx_revised",
-        "ritm0187468_json6_labs",
+        "ritm0187468_json6_labs_ph",
+        "ritm0187468_json6_labs_a1c",
         "ritm0187468_json7_basepop_with_race_eth",
     ]
 

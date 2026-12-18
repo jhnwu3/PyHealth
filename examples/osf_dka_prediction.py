@@ -22,6 +22,10 @@ Examples:
             --root /projects/<group>/RITM0187468_DKA_CSV \\
             --cache-dir /projects/<group>/pyhealth_cache \\
             --train --epochs 20
+
+    Add daily CGM summaries (only patients with CGM data)::
+
+        python examples/osf_dka_prediction.py ... --train --glucose
 """
 
 import argparse
@@ -52,6 +56,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dev", action="store_true", help="Use the first 1000 patients only.")
+    parser.add_argument(
+        "--glucose",
+        action="store_true",
+        help="Add daily CGM summaries from Dexcom and Glooko; keeps only patients with CGM.",
+    )
     return parser.parse_args()
 
 
@@ -68,8 +77,10 @@ def main() -> None:
     args = parse_args()
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
+    task = DKAPredictionOSF(glucose=args.glucose)
     dataset = OSFDKADataset(
         root=args.root,
+        tables=task.tables(),
         config_path=args.config_path,
         cache_dir=args.cache_dir,
         num_workers=args.num_workers,
@@ -80,7 +91,6 @@ def main() -> None:
         print_labels("All patients", dataset.set_task(DKASanityCheckOSF()))
         return
 
-    task = DKAPredictionOSF()
     if not args.train:
         print_labels("Included patients", dataset.set_task(task))
         return

@@ -1,187 +1,366 @@
-# OSF HealthCare DKA extract (request RITM0187468), CSV export.
-# Lists file and column names only. The data is protected health information
-# and stays on NCSA Nightingale.
-version: "1.0.0"
+# OSF HealthCare DKA extract (request RITM0187468), CSV export, with the
+# Dexcom and Glooko glucose tables built by pyhealth.datasets.osf_dka_config.
+# Generated on NCSA Nightingale from the real CSV headers by write_osf_config.
+# Column names and date formats only; the data stays on the cluster.
+# OSFDKADataset writes a fresh copy to <root>/glucose and uses that; this one
+# is the fallback and the reference for tests. pat_name is left out.
+version: 1.0.0
+generator: 444bf9f789c0
 tables:
   ritm0187468_depressionsuicide_dka:
-    file_path: "RITM0187468_DepressionSuicide_DKA.csv"
-    patient_id: "pat_mrn_id"
+    file_path: RITM0187468_DepressionSuicide_DKA.csv
+    patient_id: pat_mrn_id
     timestamp: null
+    timestamp_format: null
     attributes:
-      - "pat_mrn_id"
-      - "birth_date"
-      - "depressiondx"
-      - "depressionflg"
-      - "suicideflg"
-      - "suicidedx"
-
+    - birth_date
+    - depressiondx
+    - depressionflg
+    - suicideflg
+    - suicidedx
   ritm0187468_mychart_dka:
-    file_path: "RITM0187468_MyChart_DKA.csv"
-    patient_id: "pat_mrn_id"
+    file_path: RITM0187468_MyChart_DKA.csv
+    patient_id: pat_mrn_id
     timestamp: null
+    timestamp_format: null
     attributes:
-      - "pat_name"
-      - "birth_date"
-      - "mychartpt"
-
+    - birth_date
+    - mychartpt
   ritm0187468_wellnessvisit_dka:
-    file_path: "RITM0187468_WellnessVisit_DKA.csv"
-    patient_id: "pat_mrn_id"
+    file_path: RITM0187468_WellnessVisit_DKA.csv
+    patient_id: pat_mrn_id
     timestamp: null
+    timestamp_format: null
     attributes:
-      - "pat_mrn_id"
-      - "birth_date"
-      - "pat_name"
-      - "well"
-
+    - pat_id
+    - birth_date
+    - well
   ritm0187468_json2_officevisit:
-    file_path: "RITM0187468_json2_OfficeVisit.csv"
-    patient_id: "pat_mrn_id"
+    file_path: RITM0187468_json2_OfficeVisit.csv
+    patient_id: pat_mrn_id
     timestamp: null
+    timestamp_format: null
     attributes:
-      - "pat_mrn_id"
-      - "birth_date"
-      - "pat_name"
-      - "zde"
-
+    - pat_id
+    - birth_date
+    - zde
   ritm0187468_json3a_dx_hx_revised:
-    file_path: "RITM0187468_json3a_Dx_Hx_Revised.csv"
-    patient_id: "pat_mrn_id"
-    timestamp: "first_dx_date"
+    file_path: RITM0187468_json3a_Dx_Hx_Revised.csv
+    patient_id: pat_mrn_id
+    timestamp: first_dx_date
+    timestamp_format: '%Y-%m-%d %H:%M:%S'
     attributes:
-      - "pat_enc_csn_id"
-      - "pat_mrn_id"
-      - "pat_name"
-      - "birth_date"
-      - "gender"
-      - "ageatencounter"
-      - "dx_name"
-      - "current_icd10_list"
-      - "first_dx_date"
-      - "weight"
-      - "height_cm"
-      - "bmi_calc"
-
+    - pat_enc_csn_id
+    - birth_date
+    - pat_id
+    - gender
+    - ageatencounter
+    - dx_name
+    - current_icd10_list
+    - first_dx_date
+    - weight
+    - height_cm
+    - bmi_calc
+    source_time_formats:
+    - '%Y-%m-%d'
   ritm0187468_json4a_social_hx_revised:
-    file_path: "RITM0187468_json4a_Social_Hx_Revised.csv"
-    patient_id: "pat_mrn_id"
-    timestamp: null
+    file_path: RITM0187468_json4a_Social_Hx_Revised.csv
+    patient_id: pat_mrn_id
+    timestamp: contact_date
+    timestamp_format: '%Y-%m-%d %H:%M:%S'
     attributes:
-      - "pat_enc_csn_id"
-      - "pat_mrn_id"
-      - "pat_name"
-      - "birth_date"
-      - "gender"
-      - "ageatencounter"
-      - "contact_date"
-      - "smoking_frequency"
-      - "is_tobacco_user"
-      - "tobacco_comment"
-      - "weight"
-      - "height_cm"
-      - "bmi_calc"
-      - "illicit_drug_freq"
-      - "tobacco_pak_per_dy"
-      - "tobacco_used_years"
-      - "tobacco_pck_yrs_old"
-      - "tobacco_cur_ppd"
-      - "smoking_quit_date"
-      - "alcohol_comment"
-      - "illicit_drug_cmt"
-      - "alcohol_frequency"
-      - "smoking_start_date"
-      - "alcohol_binge"
-
+    - pat_enc_csn_id
+    - birth_date
+    - pat_id
+    - gender
+    - ageatencounter
+    - contact_date
+    - smoking_frequency
+    - is_tobacco_user
+    - tobacco_comment
+    - weight
+    - height_cm
+    - bmi_calc
+    - illicit_drug_freq
+    - tobacco_pak_per_dy
+    - tobacco_used_years
+    - tobacco_pck_yrs_old
+    - tobacco_cur_ppd
+    - smoking_quit_date
+    - alcohol_comment
+    - illicit_drug_cmt
+    - alcohol_frequency
+    - smoking_start_date
+    - alcohol_binge
+    source_time_formats:
+    - '%Y-%m-%dT%H:%M:%S'
   ritm0187468_json5a_meds_revised:
-    file_path: "RITM0187468_json5a_Meds_Revised.csv"
-    patient_id: "pat_mrn_id"
+    file_path: RITM0187468_json5a_Meds_Revised.csv
+    patient_id: pat_mrn_id
     timestamp: null
+    timestamp_format: null
     attributes:
-      - "pat_enc_csn_id"
-      - "pat_mrn_id"
-      - "pat_name"
-      - "ageatencounter"
-      - "name"
-      - "order_dose"
-      - "order_unit"
-      - "order_route"
-      - "order_freq"
-
+    - pat_enc_csn_id
+    - pat_id
+    - ageatencounter
+    - name
+    - order_dose
+    - order_unit
+    - order_route
+    - order_freq
   ritm0187468_json6_labs:
-    file_path: "RITM0187468_json6_Labs.csv"
-    patient_id: "pat_mrn_id"
+    file_path: RITM0187468_json6_Labs.csv
+    patient_id: pat_mrn_id
     timestamp: null
+    timestamp_format: null
     attributes:
-      - "pat_mrn_id"
-      - "birth_date"
-      - "pat_name"
-      - "phcsn"
-      - "phlabnm"
-      - "phvalue"
-      - "phresultdt"
-      - "a1clabnm"
-      - "a1ccsn"
-      - "a1cvalue"
-      - "a1cresultdt"
-      - "a1cordid"
-      - "rown"
-      - "cpeplabnm"
-      - "cpepcsn"
-      - "cpepvalue"
-      - "cpepresultdt"
-      - "cpepordid"
-
+    - pat_id
+    - birth_date
+    - phcsn
+    - phlabnm
+    - phvalue
+    - phresultdt
+    - a1clabnm
+    - a1ccsn
+    - a1cvalue
+    - a1cresultdt
+    - a1cordid
+    - rown
+    - cpeplabnm
+    - cpepcsn
+    - cpepvalue
+    - cpepresultdt
+    - cpepordid
+  ritm0187468_json6_labs_ph:
+    file_path: RITM0187468_json6_Labs.csv
+    patient_id: pat_mrn_id
+    timestamp: phresultdt
+    timestamp_format: '%Y-%m-%d %H:%M:%S'
+    attributes:
+    - phcsn
+    - phlabnm
+    - phvalue
+    - phresultdt
+    source_time_formats:
+    - '%Y-%m-%dT%H:%M:%S'
+    value_column: phvalue
+  ritm0187468_json6_labs_a1c:
+    file_path: RITM0187468_json6_Labs.csv
+    patient_id: pat_mrn_id
+    timestamp: a1cresultdt
+    timestamp_format: '%Y-%m-%d %H:%M:%S'
+    attributes:
+    - a1clabnm
+    - a1ccsn
+    - a1cvalue
+    - a1cresultdt
+    - a1cordid
+    source_time_formats:
+    - '%Y-%m-%dT%H:%M:%S'
+    value_column: a1cvalue
+  ritm0187468_json6_labs_cpep:
+    file_path: RITM0187468_json6_Labs.csv
+    patient_id: pat_mrn_id
+    timestamp: cpepresultdt
+    timestamp_format: '%Y-%m-%d %H:%M:%S'
+    attributes:
+    - cpeplabnm
+    - cpepcsn
+    - cpepvalue
+    - cpepresultdt
+    - cpepordid
+    source_time_formats:
+    - '%Y-%m-%dT%H:%M:%S'
+    value_column: cpepvalue
   ritm0187468_json7_basepop_with_race_eth:
-    file_path: "RITM0187468_json7_BasePop_With_Race_Eth.csv"
-    patient_id: "pat_mrn_id"
-    timestamp: null
+    file_path: RITM0187468_json7_BasePop_With_Race_Eth.csv
+    patient_id: pat_mrn_id
+    timestamp: contact_date
+    timestamp_format: '%Y-%m-%d %H:%M:%S'
     attributes:
-      - "pat_enc_csn_id"
-      - "pat_name"
-      - "birth_date"
-      - "pt_race"
-      - "ethnicity"
-      - "pat_mrn_id"
-      - "enctype"
-      - "inpatient_data_id"
-      - "contact_date"
-      - "zipcode"
-      - "ptlanguage"
-      - "ageatencounter"
-      - "gender"
-      - "dx_name"
-      - "dxcd"
-      - "payor_name"
-      - "instype"
-      - "weight"
-      - "height"
-      - "bmi"
-      - "hspwt"
-      - "hspwtdtts"
-      - "height_cm"
-      - "htdtts"
-      - "bmi_calc"
-      - "hosp_admsn_time"
-      - "hosp_dischrg_time"
-      - "hspadmitdt"
-      - "hspdcdt"
-      - "cfdx"
-      - "cfflg"
-
-  # Built by pyhealth.datasets.osf_dka_glucose.prepare_osf_glucose from the
-  # Dexcom Clarity exports, linked to MRNs by name on the cluster. Names,
-  # device identifiers and patient/device info rows are removed.
+    - pat_enc_csn_id
+    - birth_date
+    - pt_race
+    - ethnicity
+    - pat_id
+    - enctype
+    - inpatient_data_id
+    - contact_date
+    - zipcode
+    - ptlanguage
+    - ageatencounter
+    - gender
+    - dx_name
+    - dxcd
+    - payor_name
+    - instype
+    - weight
+    - height
+    - bmi
+    - hspwt
+    - hspwtdtts
+    - height_cm
+    - htdtts
+    - bmi_calc
+    - hosp_admsn_time
+    - hosp_dischrg_time
+    - hspadmitdt
+    - hspdcdt
+    - cfdx
+    - cfflg
+    source_time_formats:
+    - '%Y-%m-%dT%H:%M:%S'
   dexcom_events:
-    file_path: "glucose/dexcom_events.csv"
-    patient_id: "pat_mrn_id"
-    timestamp: "event_time"
-    timestamp_format: "%Y-%m-%dT%H:%M:%S"
+    file_path: glucose/dexcom_events.csv
+    patient_id: pat_mrn_id
+    timestamp: event_time
+    timestamp_format: '%Y-%m-%dT%H:%M:%S'
     attributes:
-      - "event_kind"
-      - "event_subtype"
-      - "glucose_mg_dl"
-      - "insulin_u"
-      - "carbs_g"
-      - "duration"
-      - "glucose_rate_mg_dl_min"
-      - "transmitter_time"
+    - event_kind
+    - event_subtype
+    - glucose_mg_dl
+    - insulin_u
+    - carbs_g
+    - duration
+    - glucose_rate_mg_dl_min
+    - transmitter_time
+  glooko_alarms:
+    file_path: glucose/glooko_alarms.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - alarm_event
+    - serial_number
+    - interval_start
+    - interval_end
+  glooko_basal:
+    file_path: glucose/glooko_basal.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - insulin_type
+    - duration_minutes
+    - percentage
+    - rate
+    - insulin_delivered_u
+    - serial_number
+    - interval_start
+    - interval_end
+  glooko_bg:
+    file_path: glucose/glooko_bg.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - glucose_value_mg_dl
+    - manual_reading
+    - serial_number
+    - interval_start
+    - interval_end
+  glooko_bolus:
+    file_path: glucose/glooko_bolus.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - insulin_type
+    - blood_glucose_input_mg_dl
+    - carbs_input_g
+    - carbs_ratio
+    - insulin_delivered_u
+    - initial_delivery_u
+    - extended_delivery_u
+    - serial_number
+    - interval_start
+    - interval_end
+  glooko_carbs:
+    file_path: glucose/glooko_carbs.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - carbs_g
+    - interval_start
+    - interval_end
+  glooko_cgm:
+    file_path: glucose/glooko_cgm.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - cgm_glucose_value_mg_dl
+    - serial_number
+    - interval_start
+    - interval_end
+  glooko_exercise:
+    file_path: glucose/glooko_exercise.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - name
+    - intensity
+    - duration_minutes
+    - calories_burned
+    - interval_start
+    - interval_end
+  glooko_food:
+    file_path: glucose/glooko_food.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - name
+    - carbs_g
+    - fat
+    - protein
+    - calories
+    - serving_quantity
+    - number_of_servings
+    - interval_start
+    - interval_end
+  glooko_insulin:
+    file_path: glucose/glooko_insulin.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - total_bolus_u
+    - total_insulin_u
+    - total_basal_u
+    - serial_number
+    - interval_start
+    - interval_end
+  glooko_manual_insulin:
+    file_path: glucose/glooko_manual_insulin.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - name
+    - value
+    - insulin_type
+    - interval_start
+    - interval_end
+  glooko_medication:
+    file_path: glucose/glooko_medication.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - name
+    - value
+    - medication_type
+    - interval_start
+    - interval_end
+  glooko_notes:
+    file_path: glucose/glooko_notes.csv
+    patient_id: pat_mrn_id
+    timestamp: glooko_timestamp
+    timestamp_format: '%Y-%m-%d %H:%M'
+    attributes:
+    - value
+    - interval_start
+    - interval_end
