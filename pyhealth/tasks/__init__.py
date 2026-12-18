@@ -1,4 +1,5 @@
 from .base_task import BaseTask
+from .ad_progression import ADProgressionPrediction as ADProgressionPrediction
 from .labtop import LabTOPHiRIDTask as LabTOPHiRIDTask
 from .cdc_covid_mortality import (
     CDCCOVIDMortalityPrediction as CDCCOVIDMortalityPrediction,
@@ -153,6 +154,10 @@ from .ehr_cxr_mimic4 import (
     EHRCXRMortalityMIMIC4 as EHRCXRMortalityMIMIC4,
     EHRCXRPhenotypingMIMIC4 as EHRCXRPhenotypingMIMIC4,
 )
+from .medpatch_mimic4 import (
+    MedPatchMortalityMIMIC4 as MedPatchMortalityMIMIC4,
+    MedPatchPhenotypingMIMIC4 as MedPatchPhenotypingMIMIC4,
+)
 from .prior_exam_preference import (
     PriorExamPreferenceTask as PriorExamPreferenceTask,
 )
@@ -247,6 +252,9 @@ from .next_visit_diagnosis_prediction import (
     NextVisitDiagnosisPredictionMIMIC4 as NextVisitDiagnosisPredictionMIMIC4,
 )
 from .medical_transcriptions_classification import MedicalTranscriptionsClassification
+from .clinical_jargon_expansion import (
+    ClinicalJargonExpansion as ClinicalJargonExpansion,
+)
 from .mortality_prediction import (
     MortalityPredictionEICU,
     MortalityPredictionEICU2,
@@ -260,6 +268,9 @@ from .survival_metabric import (
     MetabricSurvivalPrediction as MetabricSurvivalPrediction,
 )
 from .survival_mimic4 import InHospitalSurvivalMIMIC4 as InHospitalSurvivalMIMIC4
+from .survival_first_day_mimic4 import (
+    FirstDayICUSurvivalMIMIC4 as FirstDayICUSurvivalMIMIC4,
+)
 from .acuity_mimic4 import ICUAcuityMIMIC4 as ICUAcuityMIMIC4
 from .survival_preprocess_support2 import SurvivalPreprocessSupport2
 from .survival_time_to_event import (
@@ -309,6 +320,7 @@ from .bcss_tile_classification import (
 from .bcss_tissue_segmentation import (
     BCSSTissueSegmentation as BCSSTissueSegmentation,
 )
+from .isic2020_embeddings import ISIC2020Embeddings as ISIC2020Embeddings
 from .isic2020_melanoma_classification import (
     ISIC2020MelanomaClassification as ISIC2020MelanomaClassification,
 )
@@ -327,6 +339,12 @@ from .readmission_prediction import (
     ReadmissionPredictionMIMIC3,
     ReadmissionPredictionMIMIC4,
     ReadmissionPredictionOMOP,
+)
+from .cmmd_classification import (
+    CMMDMalignancyClassification as CMMDMalignancyClassification,
+)
+from .cmmd_subtype_classification import (
+    CMMDSubtypeClassification as CMMDSubtypeClassification,
 )
 from .sleep_staging import (
     sleep_staging_isruc_fn,
@@ -418,12 +436,25 @@ from .patient_linkage_mimic3 import PatientLinkageMIMIC3Task
 from .spes_soz_localization import (
     SPESSOZLocalization as SPESSOZLocalization,
 )
+from .knowrare_eicu import (
+    KnowRareICUMortalityEICU as KnowRareICUMortalityEICU,
+)
+from .knowrare_mimic3 import (
+    KnowRareICUMortalityMIMIC3 as KnowRareICUMortalityMIMIC3,
+)
 from .knowrare_mimic4 import (
     KnowRareICUMortalityMIMIC4 as KnowRareICUMortalityMIMIC4,
 )
+from .keep import KeepConditionHistoryTask as KeepConditionHistoryTask
+from .keep import KeepCooccurrenceResult as KeepCooccurrenceResult
+from .keep import build_keep_cooccurrence as build_keep_cooccurrence
+from .keep import build_keep_omop_ancestor_rollup as build_keep_omop_ancestor_rollup
 from .value_set_completion import (
     ValueSetCompletion as ValueSetCompletion,
     build_retrieval_index as build_retrieval_index,
+)
+from .value_set_completion_extended import (
+    ValueSetCompletionExtended as ValueSetCompletionExtended,
 )
 from .value_set_pair_classification import (
     ValueSetPairClassification as ValueSetPairClassification,
@@ -456,11 +487,22 @@ from .tpc_day_one import TPCDayOne as TPCDayOne
 
 from .tcga_survival_prediction import TCGASurvivalPrediction as TCGASurvivalPrediction
 from .query_focused_ehr import QueryFocusedEHRTask as QueryFocusedEHRTask
+
+from .diagnosis_evidence_retrieval import (
+    DiagnosisEvidenceRetrievalMIMIC3 as DiagnosisEvidenceRetrievalMIMIC3,
+)
 from .vasopressor_onset_mimic3 import VasopressorOnsetMIMIC3 as VasopressorOnsetMIMIC3
 from .vasopressor_onset_mimic4 import VasopressorOnsetMIMIC4 as VasopressorOnsetMIMIC4
 from .short_term_survival import (
     ShortTermSurvivalMIMIC3 as ShortTermSurvivalMIMIC3,
 )
+
+# Imported last: this task imports pyhealth.datasets, which imports the tasks
+# above, so they must already be defined.
+from .medmod_mortality_mimic4 import (
+    MedModInHospitalMortality as MedModInHospitalMortality,
+)
+
 
 def __getattr__(name: str):
     if name == "MPFClinicalPredictionTask":
@@ -482,4 +524,3 @@ from .temporal_outcome_prediction_mimic4 import (
 )
 from .diffmv_eicu import DiffmvLengthOfStayEICU as DiffmvLengthOfStayEICU
 from .icu_readmission import ICUReadmissionMIMIC3 as ICUReadmissionMIMIC3
-from .keep import build_keep_omop_ancestor_rollup as build_keep_omop_ancestor_rollup

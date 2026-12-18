@@ -5,10 +5,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 import narwhals as nw
+import polars as pl
 import yaml
 
 from .base_dataset import SOURCE_ROW, BaseDataset
-from .osf_dka_config import PATIENT_ID, prepare_osf_dka, to_standard_times
+from .osf_dka_config import PATIENT_ID, STANDARD_TIME_FORMAT, prepare_osf_dka
 
 logger = logging.getLogger(__name__)
 
@@ -33,10 +34,14 @@ class _StandardTimes:
         self.attributes = list(attributes)
 
     def __call__(self, frame: nw.LazyFrame) -> nw.LazyFrame:
-        df = frame.to_native()
-        df = df.assign(**{self.column: df[self.column].map_partitions(
-            to_standard_times, self.formats, meta=(self.column, "string")
-        )})
+        text = pl.col(self.column).cast(pl.String).str.strip_chars()
+        parsed = pl.coalesce(
+            [text.str.to_datetime(fmt, strict=False, time_unit="ms") for fmt in self.formats]
+            or [pl.lit(None, dtype=pl.Datetime("ms"))]
+        )
+        df = frame.to_native().with_columns(
+            parsed.dt.strftime(STANDARD_TIME_FORMAT).alias(self.column)
+        )
         frame = nw.from_native(df)
         if self.value_column:
             frame = frame.filter(~nw.col(self.value_column).is_null()).unique(

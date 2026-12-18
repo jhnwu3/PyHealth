@@ -95,6 +95,7 @@ from .hirid import HIRIDDataset as HIRIDDataset
 from .isruc import ISRUCDataset
 from .hmc import HMCDataset as HMCDataset
 from .medical_transcriptions import MedicalTranscriptionsDataset
+from .medlingo import MedLingoDataset as MedLingoDataset
 from .msd import (
     MSDHippocampusDataset as MSDHippocampusDataset,
     MSDProstateDataset as MSDProstateDataset,
@@ -119,6 +120,7 @@ from .jichi import JichiDRDataset as JichiDRDataset
 from .rsna_pneumonia import RSNAPneumoniaDataset as RSNAPneumoniaDataset
 from .cbis_ddsm import CBISDDSMDataset as CBISDDSMDataset
 from .isic2020 import ISIC2020Dataset as ISIC2020Dataset
+from .cmmd import CMMDDataset as CMMDDataset
 from .sample_dataset import SampleBuilder, SampleDataset, create_sample_dataset
 from .abide import ABIDEDataset as ABIDEDataset
 from .shhs import SHHSDataset
@@ -127,6 +129,7 @@ from .nsrr_sleep import NSRRSleepDataset as NSRRSleepDataset
 from .wesad import WESADDataset as WESADDataset
 from .bmd_hs import BMDHSDataset
 from .support2 import Support2Dataset
+from .tadpole import TADPOLEDataset as TADPOLEDataset
 from .synthea_csv import SyntheaCSVDataset as SyntheaCSVDataset
 from .tcga_prad import TCGAPRADDataset
 from .vsac import VSACDataset as VSACDataset
@@ -148,8 +151,17 @@ from .splitter import (
     split_by_visit,
     split_by_visit_conformal,
 )
+from .hf_splitter import (
+    split_by_label as split_by_label,
+    split_by_multilabel as split_by_multilabel,
+)
 from .gold_test_split import GoldTestSplit as GoldTestSplit
 from .mimic4_imagenome import MIMIC4ImaGenomeDataset as MIMIC4ImaGenomeDataset
+from .medmod_mimic4 import (
+    MedModMIMIC4Dataset as MedModMIMIC4Dataset,
+    MedModSplit as MedModSplit,
+    split_by_medmod as split_by_medmod,
+)
 from .eegbci import EEGBCIDataset as EEGBCIDataset  # noqa: E402
 from .ahepa_dementia import AHEPADementiaDataset as AHEPADementiaDataset
 from .bciiv2a import BCICompetitionIV2aDataset as BCICompetitionIV2aDataset
