@@ -167,3 +167,21 @@ tables:
       - "hspdcdt"
       - "cfdx"
       - "cfflg"
+
+  # Built by pyhealth.datasets.osf_dka_glucose.prepare_osf_glucose from the
+  # Dexcom Clarity exports, linked to MRNs by name on the cluster. Names,
+  # device identifiers and patient/device info rows are removed.
+  dexcom_events:
+    file_path: "glucose/dexcom_events.csv"
+    patient_id: "pat_mrn_id"
+    timestamp: "event_time"
+    timestamp_format: "%Y-%m-%dT%H:%M:%S"
+    attributes:
+      - "event_kind"
+      - "event_subtype"
+      - "glucose_mg_dl"
+      - "insulin_u"
+      - "carbs_g"
+      - "duration"
+      - "glucose_rate_mg_dl_min"
+      - "transmitter_time"

@@ -1,0 +1,498 @@
+"""Links OSF Dexcom and Glooko glucose exports to patients and flattens them.
+
+The glucose exports have no MRN; they are identified only by patient name, in
+file and folder names. Two steps, both run on NCSA Nightingale:
+
+1. :func:`build_patient_map` matches those names against ``pat_name`` in the
+   OSF tables and writes ``patient_map.csv``: one row per Dexcom file or Glooko
+   interval folder, keyed by ``pat_mrn_id``.
+2. :func:`prepare_osf_glucose` reads every mapped file and writes one long,
+   MRN-keyed CSV per kind of data, which :class:`OSFDKADataset` loads.
+
+Both functions return only counts, and never log names or paths, because
+names appear in the paths. Unmatched names and unreadable files are listed in
+review CSVs next to the outputs, for checking on the cluster.
+"""
+
+import csv
+import os
+import re
+from collections import defaultdict
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Set, Tuple
+
+import pandas as pd
+import yaml
+
+DEFAULT_CONFIG = Path(__file__).parent / "configs" / "osf_dka.yaml"
+GLUCOSE_DIR = "glucose"
+PATIENT_MAP = "patient_map.csv"
+MAP_REVIEW = "patient_map_review.csv"
+PREPARE_REVIEW = "prepare_review.csv"
+DEXCOM_EVENTS = "dexcom_events.csv"
+
+DEXCOM_TIME_FORMAT = "%Y-%m-%dT%H:%M:%S"
+
+# Dexcom Clarity header (text before any "(") -> output column. Columns not
+# listed are dropped: Index, Patient Info (names, birth date), Device Info,
+# and the device identifiers Source Device ID and Transmitter ID.
+DEXCOM_COLUMNS = {
+    "timestamp": "event_time",
+    "event type": "event_kind",
+    "event subtype": "event_subtype",
+    "glucose value": "glucose_mg_dl",
+    "insulin value": "insulin_u",
+    "carb value": "carbs_g",
+    "duration": "duration",
+    "glucose rate of change": "glucose_rate_mg_dl_min",
+    "transmitter time": "transmitter_time",
+}
+DEXCOM_OUTPUT = ["pat_mrn_id", *DEXCOM_COLUMNS.values()]
+
+_NAME_SUFFIXES = {"JR", "SR", "II", "III", "IV"}
+_DEXCOM_FILE = re.compile(
+    r"^Clarity_Export_[^_]*_(?P<name>.+?)_\d{4}_\d{2}_\d{2}_\d+$", re.IGNORECASE
+)
+_INTERVAL = re.compile(r"^(\d{2})\.(\d{2})\.(\d{4})-(\d{2})\.(\d{2})\.(\d{4})$")
+# Column names BaseDataset sets itself; a source column with one of these
+# names would be overwritten.
+_RESERVED = {"timestamp", "event_type", "patient_id"}
+_MAP_COLUMNS = ["pat_mrn_id", "source", "path", "interval_start", "interval_end"]
+
+NameKey = Tuple[str, str]
+
+
+def _norm(text: str) -> str:
+    """Upper-case letters only, so punctuation and spacing don't matter."""
+    return re.sub(r"[^A-Z]", "", str(text).upper())
+
+
+def osf_name_keys(pat_name: Optional[str]) -> Set[NameKey]:
+    """(last, first) keys for an OSF ``pat_name`` in ``LAST,FIRST MIDDLE`` form.
+
+    The middle name is ignored. A last name ending in a suffix such as JR also
+    gets a key without the suffix.
+    """
+    if not pat_name or "," not in pat_name:
+        return set()
+    last, rest = pat_name.split(",", 1)
+    firsts = rest.split()
+    if not firsts:
+        return set()
+    first = _norm(firsts[0])
+    keys = {(_norm(last), first)}
+    trimmed = [t for t in last.split() if _norm(t) not in _NAME_SUFFIXES]
+    if trimmed:
+        keys.add((_norm("".join(trimmed)), first))
+    return {key for key in keys if key[0] and key[1]}
+
+
+def _strip_suffixes(tokens: List[str]) -> List[str]:
+    while tokens and _norm(tokens[-1]) in _NAME_SUFFIXES:
+        tokens = tokens[:-1]
+    return tokens
+
+
+def dexcom_name_keys(path: str) -> Set[NameKey]:
+    """Candidate (last, first) keys from a ``Clarity_Export_<id>_<Last>_<First>_<date>_<time>.csv`` name.
+
+    Multi-part names are split every possible way into last and first.
+    """
+    match = _DEXCOM_FILE.match(Path(path).stem)
+    if not match:
+        return set()
+    keys = set()
+    tokens = [t for t in re.split(r"[_\s]+", match["name"]) if t]
+    for variant in (tokens, _strip_suffixes(tokens)):
+        for i in range(1, len(variant)):
+            keys.add((_norm("".join(variant[:i])), _norm(variant[i])))
+    return {key for key in keys if key[0] and key[1]}
+
+
+def glooko_name_keys(folder_name: str) -> Set[NameKey]:
+    """Candidate (last, first) keys from a ``'First Last'`` folder name.
+
+    The first word is the first name. Every later word may start the last
+    name, so middle names are skipped.
+    """
+    tokens = folder_name.strip().strip("'\"").split()
+    keys = set()
+    for variant in (tokens, _strip_suffixes(tokens)):
+        for i in range(1, len(variant)):
+            keys.add((_norm("".join(variant[i:])), _norm(variant[0])))
+    return {key for key in keys if key[0] and key[1]}
+
+
+def _find_column(columns: Iterable[str], name: str) -> Optional[str]:
+    for column in columns:
+        if column.strip().lower() == name:
+            return column
+    return None
+
+
+def _osf_name_index(osf_root: Path, config_path: Path) -> Dict[NameKey, Set[str]]:
+    """Maps (last, first) to MRNs, from every OSF table that has ``pat_name``."""
+    tables = yaml.safe_load(config_path.read_text())["tables"]
+    index: Dict[NameKey, Set[str]] = defaultdict(set)
+    for cfg in tables.values():
+        if "pat_name" not in cfg.get("attributes", []) or not cfg.get("patient_id"):
+            continue
+        path = osf_root / cfg["file_path"]
+        if not path.exists():
+            continue
+        header = pd.read_csv(path, nrows=0).columns
+        name_col = _find_column(header, "pat_name")
+        mrn_col = _find_column(header, cfg["patient_id"])
+        if name_col is None or mrn_col is None:
+            continue
+        pairs = pd.read_csv(
+            path, usecols=[name_col, mrn_col], dtype=str, keep_default_na=False
+        ).drop_duplicates()
+        for name, mrn in zip(pairs[name_col], pairs[mrn_col]):
+            if mrn.strip():
+                for key in osf_name_keys(name):
+                    index[key].add(mrn.strip())
+    return index
+
+
+def _match(keys: Set[NameKey], index: Dict[NameKey, Set[str]]) -> Set[str]:
+    return set().union(*(index.get(key, set()) for key in keys))
+
+
+def _iso(month: str, day: str, year: str) -> str:
+    return f"{year}-{month}-{day}"
+
+
+def build_patient_map(
+    osf_root: str,
+    dexcom_dir: Optional[str] = None,
+    glooko_root: Optional[str] = None,
+    out_dir: Optional[str] = None,
+    reference_map: Optional[str] = None,
+    config_path: Optional[str] = None,
+) -> Dict[str, int]:
+    """Matches Dexcom files and Glooko folders to OSF patients by name.
+
+    Writes to ``out_dir``:
+
+    - ``patient_map.csv``: ``pat_mrn_id, source, path, interval_start,
+      interval_end``, one row per Dexcom file or Glooko interval folder
+      matched to exactly one MRN.
+    - ``patient_map_review.csv``: files and folders whose name matched no MRN
+      or several, for checking by hand.
+
+    Both files hold paths, and paths contain names: keep ``out_dir`` in
+    protected project storage.
+
+    Args:
+        osf_root: Directory of the OSF CSV tables.
+        dexcom_dir: Directory of ``Clarity_Export_*.csv`` files.
+        glooko_root: Directory holding the ``'First Last'`` folders. Folders
+            without an ``MM.DD.YYYY-MM.DD.YYYY`` subfolder are ignored.
+        out_dir: Output directory. Defaults to ``<osf_root>/glucose``.
+        reference_map: Optional earlier mapping CSV with ``pat_mrn_id``,
+            ``dexcom folder`` and ``glooko folder`` columns, to compare with.
+        config_path: OSF YAML config. Defaults to the bundled one.
+
+    Returns:
+        Counts only: patients, files and folders matched, unmatched and
+        ambiguous, and, with ``reference_map``, agreement with it.
+    """
+    osf = Path(osf_root)
+    out = Path(out_dir) if out_dir else osf / GLUCOSE_DIR
+    out.mkdir(parents=True, exist_ok=True)
+    index = _osf_name_index(osf, Path(config_path) if config_path else DEFAULT_CONFIG)
+    counts: Dict[str, int] = {
+        "osf_name_keys": len(index),
+        "osf_patients_with_names": len(set().union(*index.values())) if index else 0,
+    }
+    rows: List[Dict[str, str]] = []
+    review: List[Dict[str, object]] = []
+
+    def resolve(source: str, path: Path, keys: Set[NameKey]) -> Optional[str]:
+        mrns = _match(keys, index)
+        status = "matched" if len(mrns) == 1 else "ambiguous" if mrns else "unmatched"
+        counts[f"{source}_{status}"] = counts.get(f"{source}_{status}", 0) + 1
+        if status != "matched":
+            review.append(
+                {"source": source, "path": str(path), "status": status, "n_mrns": len(mrns)}
+            )
+            return None
+        return next(iter(mrns))
+
+    if dexcom_dir:
+        files = sorted(p for p in Path(dexcom_dir).glob("*.csv") if p.is_file())
+        counts["dexcom_files"] = len(files)
+        for path in files:
+            mrn = resolve("dexcom", path, dexcom_name_keys(str(path)))
+            if mrn:
+                rows.append({"pat_mrn_id": mrn, "source": "dexcom", "path": str(path),
+                             "interval_start": "", "interval_end": ""})
+
+    if glooko_root:
+        folders = 0
+        for folder in sorted(p for p in Path(glooko_root).iterdir() if p.is_dir()):
+            intervals = [
+                (d, m) for d in sorted(folder.iterdir())
+                if d.is_dir() and (m := _INTERVAL.match(d.name))
+            ]
+            if not intervals:
+                continue
+            folders += 1
+            mrn = resolve("glooko", folder, glooko_name_keys(folder.name))
+            if mrn:
+                for path, m in intervals:
+                    rows.append({"pat_mrn_id": mrn, "source": "glooko", "path": str(path),
+                                 "interval_start": _iso(*m.groups()[:3]),
+                                 "interval_end": _iso(*m.groups()[3:])})
+        counts["glooko_folders"] = folders
+
+    patient_map = pd.DataFrame(rows, columns=_MAP_COLUMNS)
+    patient_map.to_csv(out / PATIENT_MAP, index=False)
+    pd.DataFrame(review, columns=["source", "path", "status", "n_mrns"]).to_csv(
+        out / MAP_REVIEW, index=False
+    )
+    counts["map_rows"] = len(patient_map)
+    for source in ("dexcom", "glooko"):
+        counts[f"patients_with_{source}"] = patient_map.loc[
+            patient_map["source"] == source, "pat_mrn_id"
+        ].nunique()
+    counts["patients_with_both"] = len(
+        set(patient_map.loc[patient_map["source"] == "dexcom", "pat_mrn_id"])
+        & set(patient_map.loc[patient_map["source"] == "glooko", "pat_mrn_id"])
+    )
+    if reference_map:
+        counts.update(compare_with_reference(patient_map, reference_map))
+    return counts
+
+
+def _source_name(source: str, path: str, interval_start: str) -> str:
+    """Dexcom file stem, or Glooko patient folder name without quotes."""
+    p = Path(path)
+    if source == "dexcom":
+        return p.stem
+    return (p.parent if interval_start else p).name.strip().strip("'\"")
+
+
+def _reference_name(source: str, value: str) -> str:
+    name = Path(value.strip().rstrip("/")).name.strip().strip("'\"")
+    return Path(name).stem if source == "dexcom" else name
+
+
+def compare_with_reference(patient_map: pd.DataFrame, reference_map: str) -> Dict[str, int]:
+    """Counts how far a new patient map agrees with an earlier one.
+
+    Args:
+        patient_map: Output of :func:`build_patient_map`.
+        reference_map: CSV with ``pat_mrn_id``, ``dexcom folder`` and
+            ``glooko folder`` columns (spacing, case and underscores ignored).
+
+    Returns:
+        Per source: ``agree`` (same file or folder for the MRN), ``differ``,
+        ``reference_only`` and ``new_only`` patient counts.
+    """
+    ref = pd.read_csv(reference_map, dtype=str, keep_default_na=False)
+    columns = {re.sub(r"[^a-z]", "", c.lower()): c for c in ref.columns}
+    mrn_col = columns.get("patmrnid")
+    counts: Dict[str, int] = {}
+    for source in ("dexcom", "glooko"):
+        col = columns.get(f"{source}folder")
+        new: Dict[str, Set[str]] = defaultdict(set)
+        for row in patient_map[patient_map["source"] == source].itertuples():
+            new[row.pat_mrn_id].add(_source_name(source, row.path, row.interval_start))
+        old: Dict[str, str] = {}
+        if mrn_col and col:
+            for mrn, value in zip(ref[mrn_col], ref[col]):
+                if mrn.strip() and value.strip():
+                    old[mrn.strip()] = _reference_name(source, value)
+        agree = sum(1 for mrn, name in old.items() if name in new.get(mrn, set()))
+        both = sum(1 for mrn in old if mrn in new)
+        counts[f"reference_{source}_agree"] = agree
+        counts[f"reference_{source}_differ"] = both - agree
+        counts[f"reference_{source}_reference_only"] = len(old) - both
+        counts[f"reference_{source}_new_only"] = sum(1 for mrn in new if mrn not in old)
+    return counts
+
+
+def _snake(name: str) -> str:
+    return re.sub(r"[^0-9a-z]+", "_", str(name).strip().lower()).strip("_")
+
+
+def glooko_columns(header: List[str]) -> List[str]:
+    """Snake-case column names for a Glooko header, unique and not reserved."""
+    columns: List[str] = []
+    for raw in header:
+        name = _snake(raw) or "column"
+        if name in _RESERVED or name in {"pat_mrn_id", "interval_start", "interval_end"}:
+            name = f"glooko_{name}"
+        candidate, n = name, 2
+        while candidate in columns:
+            candidate, n = f"{name}_{n}", n + 1
+        columns.append(candidate)
+    return columns
+
+
+def _glooko_kind(path: Path) -> str:
+    stem = _snake(path.stem)
+    return stem[: -len("_data")] if stem.endswith("_data") else stem
+
+
+def _glooko_header(path: Path) -> Optional[List[str]]:
+    """Line 2 of a Glooko CSV; line 1 is the patient's name."""
+    with open(path, newline="", encoding="utf-8-sig", errors="replace") as f:
+        reader = csv.reader(f)
+        next(reader, None)
+        return next(reader, None)
+
+
+class _CsvOutput:
+    """Appends frames to a CSV, written under a temporary name until done."""
+
+    def __init__(self, path: Path, columns: List[str]) -> None:
+        self.path, self.columns, self.rows = path, columns, 0
+        self.tmp = path.with_name(f".{path.name}.tmp")
+        pd.DataFrame(columns=columns).to_csv(self.tmp, index=False)
+
+    def append(self, frame: pd.DataFrame) -> None:
+        frame.reindex(columns=self.columns).to_csv(self.tmp, mode="a", header=False, index=False)
+        self.rows += len(frame)
+
+    def finish(self) -> None:
+        os.replace(self.tmp, self.path)
+
+
+def _read_dexcom(path: str) -> Tuple[pd.DataFrame, int]:
+    """Event rows of one Clarity export, and how many had a bad timestamp."""
+    df = pd.read_csv(path, dtype=str, keep_default_na=False,
+                     encoding="utf-8-sig", encoding_errors="replace")
+    rename = {}
+    for column in df.columns:
+        key = column.split("(")[0].strip().lower()
+        if key in DEXCOM_COLUMNS:
+            rename[column] = DEXCOM_COLUMNS[key]
+    df = df[list(rename)].rename(columns=rename)
+    if "event_time" not in df:
+        raise KeyError("no Timestamp column")
+    raw = df["event_time"].str.strip()
+    parsed = pd.to_datetime(raw, format=DEXCOM_TIME_FORMAT, errors="coerce")
+    # Patient and device info rows have no timestamp; drop them silently.
+    bad = int(((raw != "") & parsed.isna()).sum())
+    keep = parsed.notna()
+    df = df[keep].copy()
+    df["event_time"] = parsed[keep].dt.strftime(DEXCOM_TIME_FORMAT)
+    return df, bad
+
+
+def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str, int]:
+    """Flattens the mapped Dexcom and Glooko files into MRN-keyed CSVs.
+
+    Writes to ``out_dir``:
+
+    - ``dexcom_events.csv``: every timestamped Dexcom event, with names,
+      device identifiers and info rows removed.
+    - ``glooko_<kind>.csv`` for each kind of Glooko file (``cgm``, ``bg``,
+      ``bolus``, ...): rows of every file of that kind, with the union of
+      their columns, plus ``interval_start`` and ``interval_end``.
+    - ``prepare_review.csv``: files that could not be read, with the error
+      type only.
+
+    Rows repeated across a patient's files (overlapping exports or
+    intervals) are kept once.
+
+    Args:
+        out_dir: Directory holding ``patient_map.csv``; outputs go here too.
+        map_csv: Patient map. Defaults to ``<out_dir>/patient_map.csv``.
+
+    Returns:
+        Counts only: files read and failed, rows written per output.
+    """
+    out = Path(out_dir)
+    patient_map = pd.read_csv(map_csv or out / PATIENT_MAP, dtype=str, keep_default_na=False)
+    counts: Dict[str, int] = defaultdict(int)
+    failures: List[Dict[str, str]] = []
+
+    # Dexcom: one output, fixed columns.
+    dexcom = patient_map[patient_map["source"] == "dexcom"]
+    output = _CsvOutput(out / DEXCOM_EVENTS, DEXCOM_OUTPUT)
+    for mrn, group in dexcom.groupby("pat_mrn_id", sort=True):
+        frames = []
+        for path in group["path"]:
+            try:
+                frame, bad = _read_dexcom(path)
+            except Exception as error:  # noqa: BLE001 - record and continue
+                failures.append({"path": path, "error": type(error).__name__})
+                counts["dexcom_files_failed"] += 1
+                continue
+            counts["dexcom_files_read"] += 1
+            counts["dexcom_bad_timestamps"] += bad
+            frames.append(frame)
+        if frames:
+            merged = pd.concat(frames, ignore_index=True).assign(pat_mrn_id=mrn)
+            before = len(merged)
+            merged = merged.reindex(columns=DEXCOM_OUTPUT).drop_duplicates()
+            counts["dexcom_duplicate_rows"] += before - len(merged)
+            output.append(merged)
+    output.finish()
+    counts["dexcom_events_rows"] = output.rows
+
+    # Glooko pass 1: find every file and the union of columns per kind.
+    glooko = patient_map[patient_map["source"] == "glooko"]
+    files: Dict[str, List[Tuple[str, str, str, Path, List[str]]]] = defaultdict(list)
+    kind_columns: Dict[str, List[str]] = defaultdict(list)
+    for row in glooko.itertuples():
+        for path in sorted(Path(row.path).rglob("*.csv")):
+            try:
+                header = _glooko_header(path)
+            except Exception as error:  # noqa: BLE001
+                failures.append({"path": str(path), "error": type(error).__name__})
+                counts["glooko_files_failed"] += 1
+                continue
+            if not header:
+                counts["glooko_files_empty"] += 1
+                continue
+            kind = _glooko_kind(path)
+            columns = glooko_columns(header)
+            files[kind].append((row.pat_mrn_id, row.interval_start, row.interval_end, path, columns))
+            kind_columns[kind].extend(c for c in columns if c not in kind_columns[kind])
+
+    # Glooko pass 2: write each kind, one patient at a time.
+    for kind in sorted(files):
+        data_columns = kind_columns[kind]
+        output = _CsvOutput(
+            out / f"glooko_{kind}.csv",
+            ["pat_mrn_id", *data_columns, "interval_start", "interval_end"],
+        )
+        by_patient: Dict[str, list] = defaultdict(list)
+        for entry in files[kind]:
+            by_patient[entry[0]].append(entry)
+        for mrn in sorted(by_patient):
+            frames = []
+            for _, start, end, path, columns in by_patient[mrn]:
+                try:
+                    frame = pd.read_csv(
+                        path, skiprows=2, header=None, names=columns, index_col=False,
+                        dtype=str, keep_default_na=False, encoding="utf-8-sig",
+                        encoding_errors="replace", on_bad_lines="skip",
+                    )
+                except pd.errors.EmptyDataError:
+                    counts["glooko_files_empty"] += 1
+                    continue
+                except Exception as error:  # noqa: BLE001
+                    failures.append({"path": str(path), "error": type(error).__name__})
+                    counts["glooko_files_failed"] += 1
+                    continue
+                counts["glooko_files_read"] += 1
+                frames.append(frame.assign(interval_start=start, interval_end=end))
+            if frames:
+                merged = pd.concat(frames, ignore_index=True).assign(pat_mrn_id=mrn)
+                before = len(merged)
+                merged = merged.drop_duplicates(
+                    subset=["pat_mrn_id", *[c for c in data_columns if c in merged]]
+                )
+                counts["glooko_duplicate_rows"] += before - len(merged)
+                output.append(merged)
+        output.finish()
+        counts[f"glooko_{kind}_rows"] = output.rows
+
+    pd.DataFrame(failures, columns=["path", "error"]).to_csv(out / PREPARE_REVIEW, index=False)
+    return dict(counts)

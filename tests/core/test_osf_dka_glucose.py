@@ -1,0 +1,221 @@
+"""Tests for linking and flattening OSF glucose exports, on invented data only."""
+
+import csv
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from pyhealth.datasets import OSFDKADataset
+from pyhealth.datasets.osf_dka_glucose import (
+    build_patient_map,
+    dexcom_name_keys,
+    glooko_columns,
+    glooko_name_keys,
+    osf_name_keys,
+    prepare_osf_glucose,
+)
+
+DEXCOM_HEADER = [
+    "Index", "Timestamp (YYYY-MM-DDThh:mm:ss)", "Event Type", "Event Subtype",
+    "Patient Info", "Device Info", "Source Device ID", "Glucose Value (mg/dL)",
+    "Insulin Value (u)", "Carb Value (grams)", "Duration (hh:mm:ss)",
+    "Glucose Rate of Change (mg/dL/min)", "Transmitter Time (Long Integer)",
+    "Transmitter ID",
+]
+
+# Invented people. LEE,SAM is two patients, so a Sam Lee file is ambiguous.
+OSF_PEOPLE = [
+    ("DOE,JANE A", "M1"),
+    ("SMITH JR,JOHN", "M2"),
+    ("GARCIA LOPEZ,MARIA", "M3"),
+    ("LEE,SAM", "M4"),
+    ("LEE,SAM B", "M5"),
+]
+
+
+def _write_csv(path: Path, header: list, rows: list, title: str = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="") as f:
+        writer = csv.writer(f, quoting=csv.QUOTE_ALL)
+        if title is not None:
+            writer.writerow([title])
+        writer.writerow(header)
+        writer.writerows(rows)
+
+
+def _dexcom_row(index, time, kind, info="", glucose="", device="", transmitter=""):
+    return [index, time, kind, "", info, "", device, glucose, "", "", "", "", "", transmitter]
+
+
+@pytest.fixture(scope="module")
+def layout(tmp_path_factory):
+    base = tmp_path_factory.mktemp("cluster")
+    osf = base / "osf"
+    _write_csv(
+        osf / "RITM0187468_json7_BasePop_With_Race_Eth.csv",
+        ["PAT_MRN_ID", "PAT_NAME", "DXCD"],
+        [[mrn, name, "Z00.00"] for name, mrn in OSF_PEOPLE],
+    )
+
+    dexcom = base / "unscrubbed_dexom"
+    jane_rows = [
+        _dexcom_row(1, "", "FirstName", info="Jane"),
+        _dexcom_row(2, "", "LastName", info="Doe"),
+        _dexcom_row(3, "", "Device", device="DEV-1", transmitter="TX-1"),
+        _dexcom_row(4, "2024-01-02T08:00:00", "EGV", glucose="120", device="DEV-1", transmitter="TX-1"),
+        _dexcom_row(5, "2024-01-02T08:05:00", "EGV", glucose="Low", device="DEV-1"),
+        _dexcom_row(6, "01/02/2024 08:10", "EGV", glucose="130"),  # bad format
+    ]
+    _write_csv(dexcom / "Clarity_Export_00001_Doe_Jane_2024_01_03_142204.csv", DEXCOM_HEADER, jane_rows)
+    # A later export for the same patient repeats one event and adds one.
+    _write_csv(
+        dexcom / "Clarity_Export_00002_Doe_Jane_2024_02_01_142204.csv",
+        DEXCOM_HEADER,
+        [jane_rows[3], _dexcom_row(2, "2024-01-30T09:00:00", "EGV", glucose="150")],
+    )
+    _write_csv(dexcom / "Clarity_Export_00003_Lee_Sam_2024_01_03_142204.csv", DEXCOM_HEADER,
+               [_dexcom_row(1, "2024-01-02T08:00:00", "EGV", glucose="99")])
+    _write_csv(dexcom / "Clarity_Export_00004_Nobody_Known_2024_01_03_142204.csv", DEXCOM_HEADER,
+               [_dexcom_row(1, "2024-01-02T08:00:00", "EGV", glucose="99")])
+
+    glooko = base
+    smith = glooko / "'John Smith'" / "01.01.2024-03.31.2024"
+    _write_csv(smith / "cgm_data.csv", ["Timestamp", "CGM Glucose Value (mg/dl)"],
+               [["2024-01-01 00:00", "110"], ["2024-01-01 00:05", "115"]], title="John Smith")
+    _write_csv(smith / "Insulin data" / "bolus_data.csv", ["Timestamp", "Insulin Delivered (U)"],
+               [["2024-01-01 07:00", "4"]], title="John Smith")
+    (smith / "carbs_data.csv").write_text("John Smith\n")  # title only, no header
+
+    maria = glooko / "'Maria Garcia Lopez'"
+    _write_csv(maria / "01.01.2024-03.31.2024" / "cgm_data.csv",
+               ["Timestamp", "CGM Glucose Value (mg/dl)", "Serial Number"],
+               [["2024-03-30 00:00", "140", "SN1"]], title="Maria Garcia Lopez")
+    # Overlapping interval repeats the same reading once.
+    _write_csv(maria / "03.30.2024-06.30.2024" / "cgm_data.csv",
+               ["Timestamp", "CGM Glucose Value (mg/dl)", "Serial Number"],
+               [["2024-03-30 00:00", "140", "SN1"], ["2024-04-01 00:00", "150", "SN1"]],
+               title="Maria Garcia Lopez")
+
+    (glooko / "pyhealth_cache").mkdir()  # not a Glooko folder: no interval subfolder
+
+    reference = base / "old_map.csv"
+    _write_csv(reference, ["pat_name", "pat_mrn_id", "dexcom folder", "glooko folder"], [
+        ["DOE,JANE A", "M1", "Clarity_Export_00001_Doe_Jane_2024_01_03_142204.csv", ""],
+        ["SMITH JR,JOHN", "M2", "", "'John Smith'"],
+        ["GARCIA LOPEZ,MARIA", "M3", "", "Maria Lopez"],  # differs
+    ])
+    return {"osf": osf, "dexcom": dexcom, "glooko": glooko, "reference": reference}
+
+
+class TestNameKeys:
+    def test_osf_name(self):
+        assert osf_name_keys("DOE,JANE A") == {("DOE", "JANE")}
+        assert osf_name_keys("SMITH JR,JOHN") == {("SMITHJR", "JOHN"), ("SMITH", "JOHN")}
+        assert osf_name_keys("O'BRIEN-KELLY,ANN") == {("OBRIENKELLY", "ANN")}
+        assert osf_name_keys("NO COMMA") == set()
+        assert osf_name_keys(None) == set()
+
+    def test_dexcom_file(self):
+        keys = dexcom_name_keys("Clarity_Export_00001_Garcia_Lopez_Maria_2024_01_03_142204.csv")
+        assert ("GARCIALOPEZ", "MARIA") in keys
+        assert dexcom_name_keys("other.csv") == set()
+
+    def test_glooko_folder(self):
+        assert ("SMITH", "JOHN") in glooko_name_keys("'John Smith'")
+        assert ("GARCIALOPEZ", "MARIA") in glooko_name_keys("'Maria Garcia Lopez'")
+        assert ("SMITH", "JOHN") in glooko_name_keys("\"John Q Smith Jr\"")
+
+    def test_glooko_columns(self):
+        assert glooko_columns(["Timestamp", "CGM Glucose Value (mg/dl)", "Value", "value"]) == [
+            "glooko_timestamp", "cgm_glucose_value_mg_dl", "value", "value_2"
+        ]
+
+
+@pytest.fixture(scope="module")
+def prepared(layout):
+    out = layout["osf"] / "glucose"
+    map_counts = build_patient_map(
+        str(layout["osf"]), str(layout["dexcom"]), str(layout["glooko"]),
+        reference_map=str(layout["reference"]),
+    )
+    prep_counts = prepare_osf_glucose(str(out))
+    return out, map_counts, prep_counts
+
+
+class TestPatientMap:
+    def test_counts(self, prepared):
+        _, counts, _ = prepared
+        assert counts["osf_patients_with_names"] == 5
+        assert counts["dexcom_files"] == 4
+        assert counts["dexcom_matched"] == 2
+        assert counts["dexcom_ambiguous"] == 1
+        assert counts["dexcom_unmatched"] == 1
+        assert counts["glooko_folders"] == 2
+        assert counts["glooko_matched"] == 2
+        assert counts["patients_with_dexcom"] == 1
+        assert counts["patients_with_glooko"] == 2
+        assert counts["patients_with_both"] == 0
+
+    def test_reference_comparison(self, prepared):
+        _, counts, _ = prepared
+        assert counts["reference_dexcom_agree"] == 1
+        assert counts["reference_glooko_agree"] == 1
+        assert counts["reference_glooko_differ"] == 1
+        assert counts["reference_glooko_new_only"] == 0
+
+    def test_map_and_review_files(self, prepared):
+        out, _, _ = prepared
+        patient_map = pd.read_csv(out / "patient_map.csv", dtype=str, keep_default_na=False)
+        assert list(patient_map.columns) == [
+            "pat_mrn_id", "source", "path", "interval_start", "interval_end"
+        ]
+        maria = patient_map[patient_map["pat_mrn_id"] == "M3"]
+        assert sorted(maria["interval_start"]) == ["2024-01-01", "2024-03-30"]
+        review = pd.read_csv(out / "patient_map_review.csv")
+        assert sorted(review["status"]) == ["ambiguous", "unmatched"]
+
+
+class TestPrepare:
+    def test_dexcom_events(self, prepared):
+        out, _, counts = prepared
+        events = pd.read_csv(out / "dexcom_events.csv", dtype=str, keep_default_na=False)
+        assert list(events.columns) == [
+            "pat_mrn_id", "event_time", "event_kind", "event_subtype", "glucose_mg_dl",
+            "insulin_u", "carbs_g", "duration", "glucose_rate_mg_dl_min", "transmitter_time",
+        ]
+        assert set(events["pat_mrn_id"]) == {"M1"}
+        assert sorted(events["event_time"]) == [
+            "2024-01-02T08:00:00", "2024-01-02T08:05:00", "2024-01-30T09:00:00"
+        ]
+        assert counts["dexcom_bad_timestamps"] == 1
+        assert counts["dexcom_duplicate_rows"] == 1
+
+    def test_glooko_tables(self, prepared):
+        out, _, counts = prepared
+        cgm = pd.read_csv(out / "glooko_cgm.csv", dtype=str, keep_default_na=False)
+        assert list(cgm.columns) == [
+            "pat_mrn_id", "glooko_timestamp", "cgm_glucose_value_mg_dl", "serial_number",
+            "interval_start", "interval_end",
+        ]
+        assert counts["glooko_cgm_rows"] == 4  # 2 for M2, 2 for M3 after de-duplication
+        assert counts["glooko_duplicate_rows"] == 1
+        assert counts["glooko_bolus_rows"] == 1
+        assert counts["glooko_files_empty"] == 1
+        assert set(cgm.loc[cgm["pat_mrn_id"] == "M2", "serial_number"]) == {""}
+
+    def test_no_names_or_device_ids_in_outputs(self, prepared):
+        out, _, _ = prepared
+        for name in ("dexcom_events.csv", "glooko_cgm.csv", "glooko_bolus.csv"):
+            text = (out / name).read_text()
+            for word in ("Jane", "Doe", "John", "Smith", "Maria", "DEV-1", "TX-1"):
+                assert word not in text, (name, word)
+
+    def test_dataset_loads_dexcom_events(self, prepared, layout, tmp_path):
+        dataset = OSFDKADataset(
+            root=str(layout["osf"]),
+            tables=["dexcom_events"],
+            cache_dir=tmp_path,
+        )
+        events = dataset.get_patient("M1").get_events(event_type="dexcom_events")
+        assert [e.glucose_mg_dl for e in events] == ["120", "Low", "150"]
