@@ -275,7 +275,10 @@ class TestPrepare:
         import yaml
 
         out, _, counts = prepared
-        config = yaml.safe_load((out / "osf_dka_glucose.yaml").read_text())
+        dataset = OSFDKADataset(
+            root=str(layout["osf"]), tables=["glooko_cgm", "glooko_bolus"], cache_dir=tmp_path
+        )
+        config = yaml.safe_load((out / "osf_dka_generated.yaml").read_text())
         cgm = config["tables"]["glooko_cgm"]
         assert cgm["file_path"] == "glucose/glooko_cgm.csv"
         assert cgm["timestamp"] == "glooko_timestamp"
@@ -284,12 +287,28 @@ class TestPrepare:
             "cgm_glucose_value_mg_dl", "serial_number", "interval_start", "interval_end"
         ]
         assert "glooko_bolus" in config["tables"]
-        dataset = OSFDKADataset(
-            root=str(layout["osf"]), tables=["glooko_cgm", "glooko_bolus"], cache_dir=tmp_path
-        )
         events = dataset.get_patient("M3").get_events(event_type="glooko_cgm")
         assert [e.cgm_glucose_value_mg_dl for e in events] == ["140", "150"]
         assert events[0].timestamp.isoformat() == "2024-03-30T00:00:00"
+
+    def test_dataset_builds_everything(self, layout, tmp_path):
+        """One constructor call links, flattens, configures and loads."""
+        derived = tmp_path / "derived"
+        dataset = OSFDKADataset(
+            root=str(layout["osf"]),
+            dexcom_dir=str(layout["dexcom"]),
+            glooko_root=str(layout["glooko"]),
+            derived_dir=str(derived),
+            tables=["ritm0187468_json7_basepop_with_race_eth", "dexcom_events", "glooko_cgm"],
+            cache_dir=tmp_path / "cache",
+        )
+        for name in ("patient_map.csv", "dexcom_events.csv", "glooko_cgm.csv",
+                     "osf_dka_generated.yaml"):
+            assert (derived / name).exists(), name
+        patient = dataset.get_patient("M1")
+        assert len(patient.get_events(event_type="dexcom_events")) == 4
+        assert patient.get_events(event_type="ritm0187468_json7_basepop_with_race_eth")
+        assert len(dataset.get_patient("M3").get_events(event_type="glooko_cgm")) == 2
 
 
 class TestDiagnose:

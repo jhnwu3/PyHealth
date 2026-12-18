@@ -1,7 +1,9 @@
-"""Links the OSF Dexcom and Glooko exports to MRNs and flattens them.
+"""Prepares the OSF DKA data: links glucose exports, flattens them, writes the config.
 
-Runs on NCSA Nightingale. Prints counts only. Names stay in the review files
-written next to the outputs, which you check on the cluster.
+Runs on NCSA Nightingale. Prints counts, column names and date formats only.
+Names stay in the review files written next to the outputs, which you check
+on the cluster. ``OSFDKADataset`` runs the same steps itself when they are
+missing or stale; this script redoes them all and shows what happened.
 
 Example::
 
@@ -11,18 +13,33 @@ Example::
         --glooko-root /projects/<group> \\
         --reference-map /path/to/old_pat_name_id.csv
 
-Then load the prepared tables with
-``OSFDKADataset(root=<osf-root>, tables=[..., "dexcom_events"], ...)``.
+Then load any tables with
+``OSFDKADataset(root=<osf-root>, tables=[..., "dexcom_events", "glooko_cgm"], ...)``.
 """
 
 import argparse
 
+from pyhealth.datasets.osf_dka_config import prepare_osf_dka, write_osf_config
 from pyhealth.datasets.osf_dka_glucose import (
     build_patient_map,
     check_glooko_times,
     diagnose_sources,
-    prepare_osf_glucose,
 )
+
+
+def print_tables(tables: dict) -> None:
+    """Prints each table's event time and how its date columns parse."""
+    for name, entry in tables.items():
+        if "skipped" in entry:
+            print(f"  {name}: skipped ({entry['skipped']})")
+            continue
+        print(f"  {name}: event time {entry['event_time']}")
+        for column, stats in entry.get("date_columns", {}).items():
+            formats = ", ".join(f"{fmt} x{n}" for fmt, n in stats["formats"].items()) or "none"
+            print(f"    {column}: {stats['non_blank']} non-blank, {stats['unparsed']} unparsed; "
+                  f"formats: {formats}")
+            for shape, n in stats["unparsed_shapes"]:
+                print(f"      unparsed shape {shape!r}: {n}")
 
 
 def main() -> None:
@@ -33,6 +50,11 @@ def main() -> None:
     parser.add_argument("--out-dir", help="Output directory. Default: <osf-root>/glucose.")
     parser.add_argument("--reference-map", help="Earlier name-to-MRN CSV to compare with.")
     parser.add_argument("--map-only", action="store_true", help="Build the patient map only.")
+    parser.add_argument(
+        "--config-only",
+        action="store_true",
+        help="Rewrite the dataset config from the CSV headers and report date formats, then stop.",
+    )
     parser.add_argument(
         "--diagnose",
         action="store_true",
@@ -71,17 +93,38 @@ def main() -> None:
         return
 
     out_dir = args.out_dir or f"{args.osf_root.rstrip('/')}/glucose"
-    print("Patient map:")
-    counts = build_patient_map(
-        args.osf_root, args.dexcom_dir, args.glooko_root, out_dir, args.reference_map
-    )
-    for key, value in counts.items():
-        print(f"  {key}: {value}")
-    if args.map_only:
+    if args.config_only:
+        report = write_osf_config(args.osf_root, out_dir)
+        print("Tables:")
+        print_tables(report["tables"])
+        print(f"Config: {report['config']}")
         return
-    print("Prepared tables:")
-    for key, value in sorted(prepare_osf_glucose(out_dir).items()):
-        print(f"  {key}: {value}")
+    if args.map_only or args.reference_map:
+        print("Patient map:")
+        counts = build_patient_map(
+            args.osf_root, args.dexcom_dir, args.glooko_root, out_dir, args.reference_map
+        )
+        for key, value in counts.items():
+            print(f"  {key}: {value}")
+        if args.map_only:
+            return
+
+    result = prepare_osf_dka(
+        args.osf_root, args.dexcom_dir, args.glooko_root, out_dir,
+        rebuild=not args.reference_map,  # the map was just built above
+    )
+    if "map" in result:
+        print("Patient map:")
+        for key, value in result["map"].items():
+            print(f"  {key}: {value}")
+    if "glucose" in result:
+        print("Glucose tables:")
+        for key, value in sorted(result["glucose"].items()):
+            print(f"  {key}: {value}")
+    if "tables" in result:
+        print("Tables:")
+        print_tables(result["tables"])
+    print(f"Config: {result['config']}")
 
 
 if __name__ == "__main__":

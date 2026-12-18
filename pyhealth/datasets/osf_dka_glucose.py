@@ -37,7 +37,6 @@ GLOOKO_TIME_FORMAT = "%Y-%m-%d %H:%M"
 # Also accepted, then rewritten as GLOOKO_TIME_FORMAT. One bg export on the
 # cluster used US month/day/two-digit-year times.
 GLOOKO_FALLBACK_FORMATS = ("%m/%d/%y %H:%M", "%m/%d/%Y %H:%M")
-GLUCOSE_CONFIG = "osf_dka_glucose.yaml"
 
 # Formats tried for birth dates, in OSF tables and Dexcom info rows.
 _DATE_FORMATS = (
@@ -820,30 +819,6 @@ def _time_column(columns: List[str]) -> Optional[str]:
     return None
 
 
-def _write_glucose_config(
-    out: Path, kinds: Dict[str, Tuple[List[str], Optional[str]]]
-) -> Path:
-    """Writes the OSF config plus one table per prepared Glooko kind."""
-    config = yaml.safe_load(DEFAULT_CONFIG.read_text())
-    config["tables"]["dexcom_events"]["file_path"] = f"{out.name}/{DEXCOM_EVENTS}"
-    for kind, (columns, time_col) in sorted(kinds.items()):
-        config["tables"][f"glooko_{kind}"] = {
-            "file_path": f"{out.name}/glooko_{kind}.csv",
-            "patient_id": "pat_mrn_id",
-            "timestamp": time_col,
-            "timestamp_format": GLOOKO_TIME_FORMAT if time_col else None,
-            "attributes": [c for c in columns if c != time_col]
-            + ["interval_start", "interval_end"],
-        }
-    path = out / GLUCOSE_CONFIG
-    path.write_text(
-        "# Written by pyhealth.datasets.osf_dka_glucose.prepare_osf_glucose.\n"
-        "# The OSF config plus the prepared Dexcom and Glooko tables. Column names only.\n"
-        + yaml.safe_dump(config, sort_keys=False)
-    )
-    return path
-
-
 def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str, object]:
     """Flattens the mapped Dexcom and Glooko files into MRN-keyed CSVs.
 
@@ -856,9 +831,9 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
       their columns, plus ``interval_start`` and ``interval_end``.
     - ``prepare_review.csv``: files that could not be read, with the error
       type only.
-    - ``osf_dka_glucose.yaml``: the OSF config plus a table for Dexcom and
-      for each Glooko kind. :class:`OSFDKADataset` uses it automatically
-      when it exists under ``<root>/glucose``.
+
+    :func:`~pyhealth.datasets.osf_dka_config.write_osf_config` then adds
+    these files to the dataset config.
 
     Rows repeated across a patient's files (overlapping exports or
     intervals) are kept once. In each Glooko kind, the first column whose
@@ -873,7 +848,7 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
 
     Returns:
         Counts only (files read and failed, rows written and dropped per
-        output), the time column chosen per Glooko kind, and the config path.
+        output), and the time column chosen per Glooko kind.
     """
     out = Path(out_dir)
     patient_map = pd.read_csv(map_csv or out / PATIENT_MAP, dtype=str, keep_default_na=False)
@@ -925,11 +900,9 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
             kind_columns[kind].extend(c for c in columns if c not in kind_columns[kind])
 
     # Glooko pass 2: write each kind, one patient at a time.
-    kinds: Dict[str, Tuple[List[str], Optional[str]]] = {}
     for kind in sorted(files):
         data_columns = kind_columns[kind]
         time_col = _time_column(data_columns)
-        kinds[kind] = (data_columns, time_col)
         counts[f"glooko_{kind}_time_column"] = time_col or "none found"
         counts[f"glooko_{kind}_missing_time"] += 0
         counts[f"glooko_{kind}_fallback_time"] += 0
@@ -980,7 +953,6 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
         counts[f"glooko_{kind}_rows"] = output.rows
 
     pd.DataFrame(failures, columns=["path", "error"]).to_csv(out / PREPARE_REVIEW, index=False)
-    counts["glucose_config"] = str(_write_glucose_config(out, kinds))
     return dict(counts)
 
 

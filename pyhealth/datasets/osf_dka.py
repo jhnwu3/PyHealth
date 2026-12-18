@@ -2,36 +2,95 @@
 
 import logging
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence
 
-from .base_dataset import BaseDataset
+import narwhals as nw
+import yaml
+
+from .base_dataset import SOURCE_ROW, BaseDataset
+from .osf_dka_config import PATIENT_ID, prepare_osf_dka, to_standard_times
 
 logger = logging.getLogger(__name__)
 
+BUNDLED_CONFIG = Path(__file__).parent / "configs" / "osf_dka.yaml"
+
+
+class _StandardTimes:
+    """A ``preprocess_<table>`` hook for :class:`OSFDKADataset`.
+
+    Rewrites the event-time column in one format, so BaseDataset can parse
+    columns that mix formats; values no format fits become blank. For a lab
+    panel table, also drops rows without that panel's value and repeated
+    rows.
+    """
+
+    def __init__(self, table: str, column: str, formats: Sequence[str],
+                 value_column: Optional[str] = None, attributes: Sequence[str] = ()):
+        self.__name__ = f"preprocess_{table}"
+        self.column = column
+        self.formats = list(formats)
+        self.value_column = value_column
+        self.attributes = list(attributes)
+
+    def __call__(self, frame: nw.LazyFrame) -> nw.LazyFrame:
+        df = frame.to_native()
+        df = df.assign(**{self.column: df[self.column].map_partitions(
+            to_standard_times, self.formats, meta=(self.column, "string")
+        )})
+        frame = nw.from_native(df)
+        if self.value_column:
+            frame = frame.filter(~nw.col(self.value_column).is_null()).unique(
+                subset=[PATIENT_ID, *self.attributes], keep="first", order_by=[SOURCE_ROW]
+            )
+        return frame
+
 
 class OSFDKADataset(BaseDataset):
-    """OSF HealthCare's DKA extract (request RITM0187468), loaded from CSV.
+    """OSF HealthCare's DKA extract (request RITM0187468), with glucose data.
 
     The extract is a set of Epic Clarity CSV files, keyed by ``pat_mrn_id``.
     Table names are the lowercased file names, e.g.
-    ``ritm0187468_json6_labs`` for ``RITM0187468_json6_Labs.csv``. See
-    ``configs/osf_dka.yaml`` for every table and column.
+    ``ritm0187468_json6_labs`` for ``RITM0187468_json6_Labs.csv``. Dexcom
+    and Glooko glucose exports, which carry names but no MRN, are linked to
+    MRNs and loaded as ``dexcom_events`` and ``glooko_<kind>`` tables (e.g.
+    ``glooko_cgm``, ``glooko_bolus``). Every table is joined on
+    ``pat_mrn_id`` into one timeline per patient.
+
+    On first use, or when the inputs change, the dataset prepares itself
+    with :func:`~pyhealth.datasets.osf_dka_config.prepare_osf_dka`:
+
+    1. Links the glucose exports to MRNs (if ``dexcom_dir`` or
+       ``glooko_root`` is given and no patient map exists yet).
+    2. Flattens them into MRN-keyed CSVs.
+    3. Writes the YAML config from the real CSV headers: each table's event
+       time and the date formats it uses, per-panel lab tables
+       (``ritm0187468_json6_labs_ph``, ``_a1c``, ``_cpep``) timed by their
+       result times, and the glucose tables. ``pat_name`` is left out.
+
+    Event times are rewritten in one format as each table loads, so columns
+    that mix date formats load without error.
 
     Getting the data:
         The data is protected health information. It is only available on
         NCSA Nightingale to members of the approved project.
 
     Args:
-        root: Directory containing the CSV files.
+        root: Directory containing the OSF CSV files.
         tables: Tables to load. Defaults to the four that
             :class:`~pyhealth.tasks.DKAPredictionOSF` reads: diagnoses, social
             history, labs and the base population.
         dataset_name: Name of the dataset. Defaults to ``"osf_dka"``.
-        config_path: Path to a YAML config describing the tables. Defaults to
-            ``<root>/glucose/osf_dka_glucose.yaml`` if
-            :func:`~pyhealth.datasets.osf_dka_glucose.prepare_osf_glucose` has
-            written it (adding the Dexcom and Glooko tables), else the
-            bundled ``configs/osf_dka.yaml``.
+        config_path: A YAML config to use as is, skipping preparation.
+            Defaults to the generated config in ``derived_dir``.
+        dexcom_dir: Directory of ``Clarity_Export_*.csv`` files.
+        glooko_root: Directory holding the ``'First Last'`` Glooko folders.
+        derived_dir: Where the patient map, glucose tables and config are
+            written. Defaults to ``<root>/glucose``. Must be in protected
+            storage: the map holds paths, which contain names.
+        rebuild: Redo linking, flattening and the config.
+        event_times: Event-time column per table, overriding
+            :data:`~pyhealth.datasets.osf_dka_config.EVENT_TIMES`.
+        keep_columns: Identifier columns to load anyway, e.g. ``["pat_name"]``.
         **kwargs: Passed to :class:`~pyhealth.datasets.BaseDataset`, e.g.
             ``cache_dir``, ``num_workers`` and ``dev``. Pass ``cache_dir``
             inside your project's protected storage: the cache holds
@@ -41,6 +100,10 @@ class OSFDKADataset(BaseDataset):
         >>> from pyhealth.datasets import OSFDKADataset
         >>> dataset = OSFDKADataset(
         ...     root="/path/to/osf_dka_csv",
+        ...     dexcom_dir="/path/to/dexcom",
+        ...     glooko_root="/path/to/glooko",
+        ...     tables=["ritm0187468_json3a_dx_hx_revised",
+        ...             "ritm0187468_json6_labs_ph", "dexcom_events", "glooko_cgm"],
         ...     cache_dir="/path/to/protected/cache",
         ... )
     """
@@ -58,17 +121,31 @@ class OSFDKADataset(BaseDataset):
         tables: Optional[List[str]] = None,
         dataset_name: Optional[str] = None,
         config_path: Optional[str] = None,
+        dexcom_dir: Optional[str] = None,
+        glooko_root: Optional[str] = None,
+        derived_dir: Optional[str] = None,
+        rebuild: bool = False,
+        event_times: Optional[Dict[str, str]] = None,
+        keep_columns: Sequence[str] = (),
         **kwargs,
     ) -> None:
         if config_path is None:
-            # prepare_osf_glucose writes a config that adds the glucose tables.
-            prepared = Path(root) / "glucose" / "osf_dka_glucose.yaml"
-            if prepared.exists():
-                logger.info("Using the prepared glucose config in <root>/glucose")
-                config_path = str(prepared)
-            else:
-                logger.info("No config path provided, using default config")
-                config_path = str(Path(__file__).parent / "configs" / "osf_dka.yaml")
+            try:
+                prepared = prepare_osf_dka(
+                    root, dexcom_dir, glooko_root, derived_dir, rebuild,
+                    event_times, keep_columns,
+                )
+                config_path = prepared["config"]
+                for step in ("map", "glucose"):
+                    if step in prepared:
+                        logger.info("OSF DKA %s step: %s", step, prepared[step])
+            except OSError as error:
+                logger.warning(
+                    "Could not prepare the OSF DKA data (%s); using the bundled config",
+                    type(error).__name__,
+                )
+                config_path = str(BUNDLED_CONFIG)
+        self._add_time_hooks(config_path)
         super().__init__(
             root=root,
             tables=list(tables) if tables is not None else list(self.DEFAULT_TABLES),
@@ -76,3 +153,15 @@ class OSFDKADataset(BaseDataset):
             config_path=config_path,
             **kwargs,
         )
+
+    def _add_time_hooks(self, config_path: str) -> None:
+        """Adds a ``preprocess_<table>`` hook for each table whose config
+        lists ``source_time_formats``."""
+        tables = yaml.safe_load(Path(config_path).read_text()).get("tables", {})
+        for name, cfg in tables.items():
+            formats = cfg.get("source_time_formats")
+            if cfg.get("timestamp") and formats is not None:
+                setattr(self, f"preprocess_{name}", _StandardTimes(
+                    name, cfg["timestamp"], formats, cfg.get("value_column"),
+                    cfg.get("attributes", []),
+                ))

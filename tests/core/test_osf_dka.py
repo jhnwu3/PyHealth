@@ -116,6 +116,60 @@ class TestDataset:
         assert set(dataset.unique_patient_ids) == {"P1", "P2", "P3", "P4"}
         assert dataset.tables == OSFDKADataset.DEFAULT_TABLES
 
+    def test_generated_config(self, dataset, root):
+        config = yaml.safe_load((root / "glucose" / "osf_dka_generated.yaml").read_text())
+        tables = config["tables"]
+        dx = tables["ritm0187468_json3a_dx_hx_revised"]
+        assert dx["timestamp"] == "first_dx_date"
+        assert dx["source_time_formats"] == ["%Y-%m-%d"]
+        assert "pat_name" not in dx["attributes"]
+        assert tables["ritm0187468_json6_labs"]["timestamp"] is None
+        ph = tables["ritm0187468_json6_labs_ph"]
+        assert ph["timestamp"] == "phresultdt"
+        assert set(ph["source_time_formats"]) == {"%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"}
+        assert ph["attributes"] == ["phcsn", "phlabnm", "phvalue", "phresultdt"]
+
+    def test_lab_panel_tables(self, root, tmp_path):
+        dataset = OSFDKADataset(
+            root=str(root),
+            tables=["ritm0187468_json6_labs_a1c", "ritm0187468_json6_labs_ph"],
+            cache_dir=tmp_path,
+        )
+        p1 = dataset.get_patient("P1")
+        ph = p1.get_events(event_type="ritm0187468_json6_labs_ph")
+        assert [e.phvalue for e in ph] == ["7.35", "7.21"]  # sorted by result time
+        assert ph[0].timestamp.isoformat() == "2020-01-31T09:00:00"
+        a1c = dataset.get_patient("P3").get_events(event_type="ritm0187468_json6_labs_a1c")
+        assert a1c[0].timestamp.isoformat() == "2021-03-01T07:30:00"  # space-separated source
+        # P2 has no A1C value, so no A1C event.
+        assert not dataset.get_patient("P2").get_events(event_type="ritm0187468_json6_labs_a1c")
+
+    def test_config_rewritten_only_when_needed(self, dataset, root):
+        from pyhealth.datasets.osf_dka_config import prepare_osf_dka
+
+        assert "tables" not in prepare_osf_dka(str(root))  # up to date
+        changed = prepare_osf_dka(
+            str(root), event_times={"ritm0187468_json4a_social_hx_revised": None}
+        )
+        assert changed["tables"]["ritm0187468_json4a_social_hx_revised"]["event_time"] is None
+        assert "tables" in prepare_osf_dka(str(root))  # back to the defaults
+
+
+class TestTimeFormats:
+    def test_report_and_standard_times(self):
+        import pandas as pd
+
+        from pyhealth.datasets.osf_dka_config import time_format_report, to_standard_times
+
+        values = pd.Series(["2021-03-04 08:00:00", "3/5/2021 9:15", "", "soon", None])
+        report = time_format_report(values)
+        assert report["non_blank"] == 3 and report["unparsed"] == 1
+        assert report["formats"] == {"%Y-%m-%d %H:%M:%S": 1, "%m/%d/%Y %H:%M": 1}
+        assert report["unparsed_shapes"] == [("a", 1)]
+        out = to_standard_times(values, list(report["formats"]))
+        assert out.tolist()[:2] == ["2021-03-04 08:00:00", "2021-03-05 09:15:00"]
+        assert out.isna().tolist() == [False, False, True, True, True]
+
 
 class TestDKAPredictionOSF:
     def test_samples(self, dataset):
