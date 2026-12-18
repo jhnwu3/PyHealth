@@ -4,6 +4,7 @@ import csv
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
 
@@ -279,3 +280,157 @@ class TestGlucoseFeatures:
         plain = DKAPredictionOSF()
         assert "cgm_daily" not in plain(self._patient(False))[0]
         assert plain.tables() == OSFDKADataset.DEFAULT_TABLES
+
+
+def _hourly(start: datetime, days: int, value=lambda h: 120.0):
+    from datetime import timedelta
+
+    return [(start + timedelta(hours=h), value(h)) for h in range(days * 24)]
+
+
+class TestGlucoseWindows:
+    """Rolling-window DKA forecasting from CGM, on invented patients."""
+
+    def _patient(self, pid, readings, dka=None, last_dx=None):
+        t0 = datetime(2024, 1, 1)
+        dx = [_Event(t0, current_icd10_list="E11.9")]
+        if dka:
+            dx.append(_Event(dka, current_icd10_list="E10.10"))
+        if last_dx:
+            dx.append(_Event(last_dx, current_icd10_list="E11.9"))
+        cgm = [_Event(t, cgm_glucose_value_mg_dl=str(v)) for t, v in readings]
+        return _Patient(pid, {"ritm0187468_json3a_dx_hx_revised": dx, "glooko_cgm": cgm})
+
+    def test_labels_and_censoring(self):
+        from datetime import timedelta
+
+        from pyhealth.tasks import DKAGlucoseWindowsOSF
+
+        task = DKAGlucoseWindowsOSF(window=timedelta(days=7), horizon=timedelta(days=7))
+        dka = datetime(2024, 2, 5, 10, 0)
+        samples = task(self._patient("G1", _hourly(datetime(2024, 1, 1), 40), dka=dka))
+        ends = [datetime.strptime(s["record_id"].split("_")[1], "%Y%m%d") for s in samples]
+        # Prediction days Jan 8 .. Feb 5 (Feb 5 00:00 is still before the DKA).
+        assert ends[0] == datetime(2024, 1, 8) and ends[-1] == datetime(2024, 2, 5)
+        assert all(end < dka for end in ends)  # nothing at or after the first DKA
+        positives = [e for e, s in zip(ends, samples) if s["label"] == 1]
+        assert positives[0] == datetime(2024, 1, 30) and positives[-1] == datetime(2024, 2, 5)
+        times, values = samples[0]["glucose"]
+        assert times[0] == datetime(2024, 1, 1) and times[-1] == datetime(2024, 1, 7, 23)
+        assert max(times) < ends[0]  # input stops before the prediction time
+        assert values.shape[1] == 1 and np.isnan(values[0, 0]) and np.isnan(values[-1, 0])
+
+    def test_follow_up_and_coverage(self):
+        from datetime import timedelta
+
+        from pyhealth.tasks import DKAGlucoseWindowsOSF
+
+        task = DKAGlucoseWindowsOSF(window=timedelta(days=7), horizon=timedelta(days=7))
+        # No DKA, CGM for 20 days, nothing after: the last 7 days lack follow-up.
+        readings = _hourly(datetime(2024, 1, 1), 20)
+        ends = [s["record_id"] for s in task(self._patient("G3", readings))]
+        assert ends[0].endswith("20240108") and ends[-1].endswith("20240113")
+        # A later diagnosis row extends follow-up; coverage stops windows after CGM ends.
+        later = task(self._patient("G3", readings, last_dx=datetime(2024, 3, 1)))
+        assert later[-1]["record_id"].endswith("20240124")  # Jan 17-23 still half covered
+        assert all(s["label"] == 0 for s in later)
+        assert not DKAGlucoseWindowsOSF(require_follow_up=False)(self._patient("G4", []))
+
+
+@pytest.fixture(scope="module")
+def glucose_root(tmp_path_factory) -> Path:
+    """Invented OSF tables plus prepared glucose tables, 40 days of hourly CGM."""
+    from datetime import timedelta
+
+    root = tmp_path_factory.mktemp("osf_glucose")
+    tables = yaml.safe_load(CONFIG.read_text())["tables"]
+
+    def write(name, rows):
+        cfg = tables[name]
+        columns = list(dict.fromkeys([cfg["patient_id"], *cfg["attributes"]]))
+        if cfg.get("timestamp"):
+            columns = list(dict.fromkeys([*columns, cfg["timestamp"]]))
+        path = root / cfg["file_path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=columns)
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({col: row.get(col, "") for col in columns})
+
+    dx = []
+    for pid in ("G1", "G2"):  # first DKA on day 35
+        dx += [{"pat_mrn_id": pid, "first_dx_date": "2024-01-01", "current_icd10_list": "E10.9"},
+               {"pat_mrn_id": pid, "first_dx_date": "2024-02-05", "current_icd10_list": "E10.10"}]
+    for pid in ("G3", "G4"):  # no DKA; seen again in March
+        dx += [{"pat_mrn_id": pid, "first_dx_date": "2024-01-01", "current_icd10_list": "E10.9"},
+               {"pat_mrn_id": pid, "first_dx_date": "2024-03-15", "current_icd10_list": "E10.9"}]
+    write("ritm0187468_json3a_dx_hx_revised", dx)
+    write("ritm0187468_json7_basepop_with_race_eth",
+          [{"pat_mrn_id": p, "dxcd": "Z00.00"} for p in ("G1", "G2", "G3", "G4")])
+
+    t0 = datetime(2024, 1, 1)
+    rise = lambda h: 110.0 + (h / 24) * 6 + 15 * np.sin(h / 4)  # noqa: E731
+    flat = lambda h: 125.0 + 20 * np.sin(h / 5)  # noqa: E731
+    dexcom, glooko = [], []
+    for pid, curve, rows, fmt in (("G1", rise, dexcom, "%Y-%m-%dT%H:%M:%S"),
+                                  ("G3", flat, dexcom, "%Y-%m-%dT%H:%M:%S"),
+                                  ("G2", rise, glooko, "%Y-%m-%d %H:%M"),
+                                  ("G4", flat, glooko, "%Y-%m-%d %H:%M")):
+        for time, value in _hourly(t0, 40, curve):
+            stamp = time.strftime(fmt)
+            if rows is dexcom:
+                rows.append({"pat_mrn_id": pid, "event_time": stamp, "event_kind": "EGV",
+                             "glucose_mg_dl": f"{value:.0f}"})
+            else:
+                rows.append({"pat_mrn_id": pid, "glooko_timestamp": stamp,
+                             "cgm_glucose_value_mg_dl": f"{value:.0f}"})
+    write("dexcom_events", dexcom)
+    write("glooko_cgm", glooko)
+    return root
+
+
+class TestGlucoseWindowsWithRNN:
+    def test_dataset_task_and_rnn(self, glucose_root, tmp_path):
+        import torch
+        from datetime import timedelta
+
+        from pyhealth.datasets import get_dataloader
+        from pyhealth.models import RNN
+        from pyhealth.tasks import DKAGlucoseWindowsOSF
+
+        task = DKAGlucoseWindowsOSF(window=timedelta(days=7), horizon=timedelta(days=7))
+        dataset = OSFDKADataset(root=str(glucose_root), tables=task.tables(), cache_dir=tmp_path)
+        samples = dataset.set_task(task)
+        labels = [int(s["label"].item()) for s in samples]
+        assert sum(labels) == 2 * 7  # G1 and G2: Jan 29 .. Feb 4 predict the Feb 5 DKA
+        assert 0 < labels.count(0)
+        first = samples[0]["glucose"]
+        assert first.shape == (7 * 24, 2)  # hourly steps; value + missing indicator
+
+        model = RNN(dataset=samples, embedding_dim=16, hidden_dim=16)
+        batch = next(iter(get_dataloader(samples, batch_size=8, shuffle=True)))
+        out = model(**batch)
+        out["loss"].backward()
+        assert out["y_prob"].shape == (8, 1)
+        assert torch.isfinite(out["loss"])
+
+    def test_trainer_with_patient_split(self, glucose_root, tmp_path):
+        from datetime import timedelta
+
+        from pyhealth.datasets import PatientSplit, get_dataloader
+        from pyhealth.models import RNN
+        from pyhealth.tasks import DKAGlucoseWindowsOSF
+        from pyhealth.trainer import Trainer
+
+        task = DKAGlucoseWindowsOSF(window=timedelta(days=7), horizon=timedelta(days=7))
+        dataset = OSFDKADataset(root=str(glucose_root), tables=task.tables(), cache_dir=tmp_path)
+        train, val, test = dataset.set_task(task, split=PatientSplit(ratios=(0.5, 0.25, 0.25), seed=0))
+        patients = [{s["patient_id"] for s in part} for part in (train, val, test)]
+        assert not (patients[0] & patients[1]) and not (patients[0] & patients[2])
+        trainer = Trainer(model=RNN(dataset=train, embedding_dim=8, hidden_dim=8),
+                          metrics=["roc_auc", "pr_auc"], enable_logging=False)
+        trainer.train(train_dataloader=get_dataloader(train, batch_size=16, shuffle=True),
+                      epochs=1)
+        scores = trainer.evaluate(get_dataloader(test, batch_size=16, shuffle=False))
+        assert "loss" in scores

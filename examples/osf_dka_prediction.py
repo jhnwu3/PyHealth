@@ -26,16 +26,23 @@ Examples:
     Add daily CGM summaries (only patients with CGM data)::
 
         python examples/osf_dka_prediction.py ... --train --glucose
+
+    Forecast a first DKA from the last 14 days of hourly CGM glucose, one
+    window per day, with an RNN::
+
+        python examples/osf_dka_prediction.py ... --task glucose-windows --train \\
+            --window-days 14 --horizon-days 30
 """
 
 import argparse
 from collections import Counter
+from datetime import timedelta
 
 import torch
 
 from pyhealth.datasets import OSFDKADataset, PatientSplit, get_dataloader
-from pyhealth.models import MLP
-from pyhealth.tasks import DKAPredictionOSF, DKASanityCheckOSF
+from pyhealth.models import MLP, RNN
+from pyhealth.tasks import DKAGlucoseWindowsOSF, DKAPredictionOSF, DKASanityCheckOSF
 from pyhealth.trainer import Trainer
 
 
@@ -48,7 +55,15 @@ def parse_args() -> argparse.Namespace:
         help="Cache directory inside protected project storage.",
     )
     parser.add_argument("--config-path", default=None, help="Optional YAML config override.")
-    parser.add_argument("--task", choices=["prediction", "sanity"], default="prediction")
+    parser.add_argument(
+        "--task", choices=["prediction", "sanity", "glucose-windows"], default="prediction"
+    )
+    parser.add_argument("--window-days", type=int, default=14,
+                        help="glucose-windows: days of CGM input.")
+    parser.add_argument("--horizon-days", type=int, default=30,
+                        help="glucose-windows: days ahead to look for a first DKA.")
+    parser.add_argument("--stride-days", type=int, default=1,
+                        help="glucose-windows: days between prediction times.")
     parser.add_argument("--train", action="store_true", help="Train and evaluate an MLP.")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=256)
@@ -77,7 +92,14 @@ def main() -> None:
     args = parse_args()
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
 
-    task = DKAPredictionOSF(glucose=args.glucose)
+    if args.task == "glucose-windows":
+        task = DKAGlucoseWindowsOSF(
+            window=timedelta(days=args.window_days),
+            horizon=timedelta(days=args.horizon_days),
+            stride=timedelta(days=args.stride_days),
+        )
+    else:
+        task = DKAPredictionOSF(glucose=args.glucose)
     dataset = OSFDKADataset(
         root=args.root,
         tables=task.tables(),
@@ -92,17 +114,20 @@ def main() -> None:
         return
 
     if not args.train:
-        print_labels("Included patients", dataset.set_task(task))
+        samples = dataset.set_task(task)
+        print_labels("Included samples", samples)
+        print(f"  patients: {len({s['patient_id'] for s in samples})}")
         return
 
-    # Processors are fitted on the training patients only.
+    # Processors are fitted on the training patients only. Splitting by
+    # patient keeps one patient's overlapping windows in a single split.
     train, val, test = dataset.set_task(
         task, split=PatientSplit(ratios=(0.8, 0.1, 0.1), seed=args.seed)
     )
     for name, part in (("Train", train), ("Validation", val), ("Test", test)):
         print_labels(name, part)
 
-    model = MLP(dataset=train)
+    model = RNN(dataset=train) if args.task == "glucose-windows" else MLP(dataset=train)
     trainer = Trainer(
         model=model,
         device=device,

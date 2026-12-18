@@ -122,6 +122,7 @@ from .physionet2012_stepwise_mortality import (
 from .deid_ner import DeIDNERTask
 from .dka import DKAPredictionMIMIC4, T1DDKAPredictionMIMIC4
 from .dka_osf import (
+    DKAGlucoseWindowsOSF as DKAGlucoseWindowsOSF,
     DKAPredictionOSF as DKAPredictionOSF,
     DKASanityCheckOSF as DKASanityCheckOSF,
 )

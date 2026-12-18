@@ -145,15 +145,11 @@ def cgm_value(value: Any) -> Optional[float]:
     return to_float(value)
 
 
-def daily_cgm(patient: Any) -> Optional[Tuple[List[datetime], np.ndarray]]:
-    """Summarizes a patient's CGM readings per calendar day.
+def cgm_readings(patient: Any) -> List[Tuple[datetime, float]]:
+    """A patient's CGM readings in mg/dL, sorted by time.
 
     Readings come from Dexcom (``EGV`` events) and Glooko CGM files; a
     reading in both at the same minute counts once.
-
-    Returns:
-        ``(days, values)`` with one row per day that has readings and the
-        columns of :data:`CGM_FEATURES`, or None if there are no readings.
     """
     readings = set()
     for event in patient.get_events(event_type=DEXCOM_TABLE):
@@ -167,6 +163,34 @@ def daily_cgm(patient: Any) -> Optional[Tuple[List[datetime], np.ndarray]]:
         value = cgm_value(getattr(event, "cgm_glucose_value_mg_dl", None))
         if time is not None and value is not None:
             readings.add((time.replace(second=0, microsecond=0), value))
+    return sorted(readings)
+
+
+def dka_times(patient: Any) -> List[datetime]:
+    """Times of the patient's DKA-coded rows, sorted.
+
+    A diagnosis-table row counts at its ``first_dx_date``; a base-population
+    row (an encounter) at its ``contact_date``. Rows without a time are
+    skipped.
+    """
+    times = set()
+    for table, attr in ((DX_TABLE, "current_icd10_list"), (BASEPOP_TABLE, "dxcd")):
+        for event in patient.get_events(event_type=table):
+            if any(map(is_dka_code, split_codes(getattr(event, attr, None)))):
+                time = event_time(event)
+                if time is not None:
+                    times.add(time)
+    return sorted(times)
+
+
+def daily_cgm(patient: Any) -> Optional[Tuple[List[datetime], np.ndarray]]:
+    """Summarizes a patient's CGM readings per calendar day.
+
+    Returns:
+        ``(days, values)`` with one row per day that has readings and the
+        columns of :data:`CGM_FEATURES`, or None if there are no readings.
+    """
+    readings = cgm_readings(patient)
     if not readings:
         return None
     by_day: Dict[datetime, List[float]] = {}
@@ -413,3 +437,139 @@ class DKASanityCheckOSF(BaseTask):
                 "label": dka_label(patient),
             }
         ]
+
+
+class DKAGlucoseWindowsOSF(BaseTask):
+    """Forecasts DKA from recent CGM glucose, in rolling windows.
+
+    For each patient with CGM data, a prediction time is placed at midnight
+    every ``stride``. Each prediction time ``t`` gives one sample:
+
+    - Input ``glucose``: hourly (``resolution``) mean CGM glucose over
+      ``[t - window, t)``, from Dexcom and Glooko combined. Steps with no
+      reading are left missing; the processor z-scores the values, marks
+      missing steps with an indicator and forward-fills them. Nothing at or
+      after ``t`` is used.
+    - Label: 1 if the patient's first DKA (see :func:`dka_times`) falls in
+      ``(t, t + horizon]``, else 0.
+
+    Censoring:
+        - Only prediction times before the patient's first DKA are used, so
+          the task predicts a first DKA and no window holds DKA data.
+        - Windows with readings in fewer than ``min_coverage`` of their steps
+          are skipped.
+        - With ``require_follow_up``, a window labelled 0 is kept only if
+          the patient has data (a CGM reading or a timed diagnosis or
+          encounter) at or after ``t + horizon``, so "no DKA" means "no DKA
+          seen during a horizon we observed".
+
+    Args:
+        window: Length of the glucose input. Defaults to 14 days.
+        horizon: How far ahead to look for DKA. Defaults to 30 days.
+        stride: Time between prediction times. Defaults to 1 day.
+        resolution: Step of the glucose series. Defaults to 1 hour.
+        min_coverage: Least fraction of steps with a reading. Defaults to 0.5.
+        require_follow_up: See Censoring. Defaults to True.
+
+    Examples:
+        >>> from pyhealth.datasets import OSFDKADataset
+        >>> from pyhealth.models import RNN
+        >>> from pyhealth.tasks import DKAGlucoseWindowsOSF
+        >>> task = DKAGlucoseWindowsOSF()
+        >>> dataset = OSFDKADataset(root="/path/to/osf_dka_csv", tables=task.tables(),
+        ...                         cache_dir="/path/to/protected/cache")
+        >>> samples = dataset.set_task(task)
+        >>> model = RNN(dataset=samples)
+    """
+
+    task_name: str = "DKAGlucoseWindowsOSF"
+
+    def __init__(
+        self,
+        window: timedelta = timedelta(days=14),
+        horizon: timedelta = timedelta(days=30),
+        stride: timedelta = timedelta(days=1),
+        resolution: timedelta = timedelta(hours=1),
+        min_coverage: float = 0.5,
+        require_follow_up: bool = True,
+    ) -> None:
+        if window % resolution or window <= timedelta(0):
+            raise ValueError("window must be a positive multiple of resolution")
+        self.window = window
+        self.horizon = horizon
+        self.stride = stride
+        self.resolution = resolution
+        self.min_coverage = min_coverage
+        self.require_follow_up = require_follow_up
+        self.steps = window // resolution
+        self.input_schema: Dict[str, Tuple[str, Dict[str, Any]]] = {
+            "glucose": ("timeseries", {
+                "sampling_rate": resolution,
+                "normalization": "zscore",
+                "missing_indicators": True,
+            }),
+        }
+        self.output_schema: Dict[str, str] = {"label": "binary"}
+
+    def tables(self) -> List[str]:
+        """The OSFDKADataset tables this task reads."""
+        return [DX_TABLE, BASEPOP_TABLE, DEXCOM_TABLE, GLOOKO_CGM_TABLE]
+
+    def _binned(self, readings: List[Tuple[datetime, float]]) -> Tuple[np.ndarray, np.ndarray]:
+        """Mean reading per ``resolution`` step, as (step starts, means)."""
+        origin = readings[0][0].replace(hour=0, minute=0)
+        index = np.array([(time - origin) // self.resolution for time, _ in readings])
+        values = np.array([value for _, value in readings])
+        steps, inverse = np.unique(index, return_inverse=True)
+        means = np.bincount(inverse, weights=values) / np.bincount(inverse)
+        starts = np.array([origin + int(k) * self.resolution for k in steps], dtype=object)
+        return starts, means
+
+    def __call__(self, patient: Any) -> List[Dict[str, Any]]:
+        """Builds one sample per usable prediction time.
+
+        Args:
+            patient: A :class:`~pyhealth.data.Patient`.
+
+        Returns:
+            Samples with ``patient_id``, ``record_id`` (patient and
+            prediction date), ``glucose`` and ``label``.
+        """
+        readings = cgm_readings(patient)
+        if not readings:
+            return []
+        dkas = dka_times(patient)
+        first_dka = dkas[0] if dkas else None
+        starts, means = self._binned(readings)
+
+        last_seen = readings[-1][0]
+        for table in (DX_TABLE, BASEPOP_TABLE):
+            for event in patient.get_events(event_type=table):
+                time = event_time(event)
+                if time is not None and time > last_seen:
+                    last_seen = time
+
+        day = datetime(readings[0][0].year, readings[0][0].month, readings[0][0].day)
+        t = day + self.window
+        stop = min(last_seen, first_dka) if first_dka else last_seen
+        samples = []
+        while t <= stop:
+            if first_dka is not None and t >= first_dka:
+                break
+            lo = np.searchsorted(starts, t - self.window)
+            hi = np.searchsorted(starts, t)
+            if hi - lo >= self.min_coverage * self.steps:
+                label = int(first_dka is not None and t < first_dka <= t + self.horizon)
+                if label or not self.require_follow_up or last_seen >= t + self.horizon:
+                    # Anchor the first and last steps so every series has
+                    # ``steps`` rows, starting at t - window.
+                    times = [t - self.window, *starts[lo:hi], t - self.resolution]
+                    values = np.concatenate([[np.nan], means[lo:hi], [np.nan]])[:, None]
+                    samples.append({
+                        "patient_id": patient.patient_id,
+                        "record_id": f"{patient.patient_id}_{t:%Y%m%d}",
+                        "glucose": (times, values),
+                        "label": label,
+                    })
+            t += self.stride
+        return samples
