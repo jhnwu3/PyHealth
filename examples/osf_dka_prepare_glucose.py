@@ -17,7 +17,11 @@ Then load the prepared tables with
 
 import argparse
 
-from pyhealth.datasets.osf_dka_glucose import build_patient_map, prepare_osf_glucose
+from pyhealth.datasets.osf_dka_glucose import (
+    build_patient_map,
+    diagnose_sources,
+    prepare_osf_glucose,
+)
 
 
 def main() -> None:
@@ -28,7 +32,23 @@ def main() -> None:
     parser.add_argument("--out-dir", help="Output directory. Default: <osf-root>/glucose.")
     parser.add_argument("--reference-map", help="Earlier name-to-MRN CSV to compare with.")
     parser.add_argument("--map-only", action="store_true", help="Build the patient map only.")
+    parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        help="Report name shapes and partial-match counts, then stop. Prints no names.",
+    )
     args = parser.parse_args()
+
+    if args.diagnose:
+        report = diagnose_sources(args.osf_root, args.dexcom_dir, args.glooko_root)
+        for key, value in report.items():
+            if isinstance(value, list):
+                print(f"  {key}:")
+                for item in value:
+                    print(f"    {item}")
+            else:
+                print(f"  {key}: {value}")
+        return
 
     out_dir = args.out_dir or f"{args.osf_root.rstrip('/')}/glucose"
     print("Patient map:")

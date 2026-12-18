@@ -17,7 +17,7 @@ review CSVs next to the outputs, for checking on the cluster.
 import csv
 import os
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
@@ -264,6 +264,94 @@ def build_patient_map(
     if reference_map:
         counts.update(compare_with_reference(patient_map, reference_map))
     return counts
+
+
+def name_shape(name: str) -> str:
+    """A file or folder name with every run of letters replaced by ``a``.
+
+    Digits become ``9`` and punctuation is kept, so the shape shows the
+    naming pattern without the name, e.g. ``a_a_99999_a_a_9999_99_99_999999.a``.
+    """
+    return re.sub(r"[A-Za-z]+", "a", re.sub(r"[0-9]", "9", name))
+
+
+def _top_shapes(names: Iterable[str], n: int = 8) -> List[Tuple[str, int]]:
+    shapes: Dict[str, int] = defaultdict(int)
+    for name in names:
+        shapes[name_shape(name)] += 1
+    return sorted(shapes.items(), key=lambda item: -item[1])[:n]
+
+
+def _partial_match_counts(
+    prefix: str, keys_per_item: List[Set[NameKey]], index: Dict[NameKey, Set[str]]
+) -> Dict[str, int]:
+    """How many items match one MRN or several, match by last or first name alone, or match with first and last swapped."""
+    lasts = {last for last, _ in index}
+    firsts = {first for _, first in index}
+    counts = {f"{prefix}_{k}": 0 for k in
+              ("one_mrn", "several_mrns", "last_name_found", "first_name_found",
+               "match_if_swapped")}
+    for keys in keys_per_item:
+        n_mrns = len(_match(keys, index))
+        counts[f"{prefix}_one_mrn"] += n_mrns == 1
+        counts[f"{prefix}_several_mrns"] += n_mrns > 1
+        counts[f"{prefix}_last_name_found"] += any(last in lasts for last, _ in keys)
+        counts[f"{prefix}_first_name_found"] += any(first in firsts for _, first in keys)
+        counts[f"{prefix}_match_if_swapped"] += bool(
+            _match({(first, last) for last, first in keys}, index)
+        )
+    return counts
+
+
+def diagnose_sources(
+    osf_root: str,
+    dexcom_dir: Optional[str] = None,
+    glooko_root: Optional[str] = None,
+    config_path: Optional[str] = None,
+) -> Dict[str, object]:
+    """Explains why files or folders don't match, without showing names.
+
+    Reports counts, and the most common name *shapes* (see :func:`name_shape`)
+    of Dexcom files, Glooko folders and their subfolders.
+
+    Args:
+        osf_root: Directory of the OSF CSV tables.
+        dexcom_dir: Directory of Dexcom exports.
+        glooko_root: Directory holding the Glooko patient folders.
+        config_path: OSF YAML config. Defaults to the bundled one.
+
+    Returns:
+        Counts and shape lists. No names or paths.
+    """
+    index = _osf_name_index(Path(osf_root), Path(config_path) if config_path else DEFAULT_CONFIG)
+    report: Dict[str, object] = {"osf_name_keys": len(index)}
+    if dexcom_dir:
+        files = sorted(p for p in Path(dexcom_dir).iterdir() if p.is_file())
+        csvs = [p for p in files if p.suffix.lower() == ".csv"]
+        keys = [dexcom_name_keys(str(p)) for p in csvs]
+        report["dexcom_files_any_type"] = len(files)
+        report["dexcom_csv_files"] = len(csvs)
+        report["dexcom_names_parsed"] = sum(1 for k in keys if k)
+        report["dexcom_file_shapes"] = _top_shapes(p.name for p in files)
+        report.update(_partial_match_counts("dexcom", [k for k in keys if k], index))
+    if glooko_root:
+        folders = sorted(p for p in Path(glooko_root).iterdir() if p.is_dir())
+        children = [c for f in folders for c in f.iterdir() if c.is_dir()]
+        with_interval = [
+            f for f in folders if any(c.is_dir() and _INTERVAL.match(c.name) for c in f.iterdir())
+        ]
+        report["glooko_folders"] = len(folders)
+        report["glooko_folders_with_interval_subfolder"] = len(with_interval)
+        report["glooko_subfolders"] = len(children)
+        report["glooko_folder_shapes"] = _top_shapes(f.name for f in folders)
+        report["glooko_subfolder_shapes"] = _top_shapes(c.name for c in children)
+        report["glooko_csv_files_per_depth"] = sorted(
+            Counter(len(p.relative_to(glooko_root).parts) for p in Path(glooko_root).rglob("*.csv")).items()
+        )
+        report.update(
+            _partial_match_counts("glooko", [glooko_name_keys(f.name) for f in folders], index)
+        )
+    return report
 
 
 def _source_name(source: str, path: str, interval_start: str) -> str:

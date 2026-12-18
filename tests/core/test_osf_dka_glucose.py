@@ -219,3 +219,24 @@ class TestPrepare:
         )
         events = dataset.get_patient("M1").get_events(event_type="dexcom_events")
         assert [e.glucose_mg_dl for e in events] == ["120", "Low", "150"]
+
+
+class TestDiagnose:
+    def test_shapes_and_counts_without_names(self, layout):
+        from pyhealth.datasets.osf_dka_glucose import diagnose_sources, name_shape
+
+        assert name_shape("Clarity_Export_00001_Doe_Jane_2024_01_03_142204.csv") == (
+            "a_a_99999_a_a_9999_99_99_999999.a"
+        )
+        assert name_shape("'John Smith'") == "'a a'"
+        report = diagnose_sources(str(layout["osf"]), str(layout["dexcom"]), str(layout["glooko"]))
+        assert report["dexcom_csv_files"] == 4
+        assert report["dexcom_names_parsed"] == 4
+        assert report["dexcom_one_mrn"] == 2
+        assert report["dexcom_several_mrns"] == 1
+        assert report["dexcom_last_name_found"] == 3
+        assert report["glooko_folders_with_interval_subfolder"] == 2
+        assert ("99.99.9999-99.99.9999", 3) in report["glooko_subfolder_shapes"]
+        text = repr(report)
+        for word in ("Jane", "Doe", "John", "Smith", "Maria", "Lee"):
+            assert word not in text
