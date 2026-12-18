@@ -119,7 +119,10 @@ class NameSearch:
         if (out / MAP_REVIEW).exists():
             review = pd.read_csv(out / MAP_REVIEW, dtype=str, keep_default_na=False)
             for path, status in zip(review["path"], review["status"]):
-                self.linked[path] = f"not linked: {status}"
+                if status.startswith("linked"):
+                    self.linked[path] = f"{self.linked.get(path, 'linked')}; check: {status}"
+                else:
+                    self.linked[path] = f"not linked: {status}"
 
     def _index_osf(self, path: Path) -> None:
         try:
@@ -245,6 +248,8 @@ def audit_review(search: NameSearch, out_dir: Optional[str] = None) -> Dict[str,
     """
     out = Path(out_dir) if out_dir else search.osf_root / GLUCOSE_DIR
     review = pd.read_csv(out / MAP_REVIEW, dtype=str, keep_default_na=False)
+    # Linked entries flagged for a second look aren't missing from OSF.
+    review = review[~review["status"].str.startswith("linked")]
     keys, lasts, firsts, first_dobs = search.name_sets()
     counts: Counter = Counter()
     for source, path, status in zip(review["source"], review["path"], review["status"]):

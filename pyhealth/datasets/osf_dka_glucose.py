@@ -145,6 +145,114 @@ def glooko_name_keys(folder_name: str) -> Set[NameKey]:
     return {key for key in keys if key[0] and key[1]}
 
 
+def _name_words(words: Iterable[str]) -> List[str]:
+    """Upper-case, letters-only name words, without numbers or a final JR/SR."""
+    return _strip_suffixes([w for w in (_norm(w) for w in words if not w.isdigit()) if w])
+
+
+def dexcom_name_words(path: str) -> List[str]:
+    """The words of the name in a Dexcom export's file name, in order."""
+    match = _DEXCOM_FILE.match(Path(path).stem)
+    return _name_words(re.split(r"[_\s]+", match["name"])) if match else []
+
+
+def glooko_name_words(folder_name: str) -> List[str]:
+    """The words of a Glooko ``'First Middle Last'`` folder name, in order."""
+    return _name_words(folder_name.strip().strip("'\"").split())
+
+
+class OSFName:
+    """An OSF ``LAST,FIRST MIDDLE`` name, split for word-by-word matching.
+
+    ``lasts`` holds the whole last name and each of its words (so GARCIA
+    LOPEZ also matches GARCIA); ``firsts`` the first name, its part before a
+    hyphen, and first and middle names run together (MARY JANE as MARYJANE).
+    """
+
+    def __init__(self, pat_name: str):
+        last, _, rest = pat_name.partition(",")
+        words = [w for w in rest.split() if _norm(w)]
+        last_words = [w for w in (_norm(w) for w in last.split()) if w and w not in _NAME_SUFFIXES]
+        self.lasts = {w for w in (_norm(last), "".join(last_words), *last_words) if w}
+        self.firsts = _first_names(words[0]) | {"".join(_norm(w) for w in words)} if words else set()
+        self.middles = [_norm(w) for w in words[1:]]
+
+
+def _middle_agrees(word: str, middles: List[str]) -> bool:
+    """A word matches a middle name in full, or as its initial either way."""
+    return any(
+        word == m or (len(word) == 1 and m.startswith(word)) or (len(m) == 1 and word.startswith(m))
+        for m in middles
+    )
+
+
+def middle_name_check(words: List[str], name: OSFName) -> str:
+    """Compares the name words of an export with one OSF name.
+
+    Tries every way of finding the OSF last name (one or more adjacent words)
+    and first name (another word) among ``words``, in any order; the words
+    left over are the export's middle names. Returns the best outcome:
+
+    - ``agrees``: there are leftover words and each matches an OSF middle
+      name or its initial.
+    - ``not_given``: no words are left over.
+    - ``one_sided``: leftover words, but the OSF name has no middle name.
+    - ``differs``: leftover words that don't match the OSF middle names.
+    - ``not_compared``: first and last name aren't both among the words.
+    """
+    found = set()
+    n = len(words)
+    for i in range(n):
+        for j in range(i + 1, n + 1):
+            if "".join(words[i:j]) not in name.lasts:
+                continue
+            for k in range(n):
+                if i <= k < j or words[k] not in name.firsts:
+                    continue
+                left = [w for m, w in enumerate(words) if not (i <= m < j) and m != k]
+                if not left:
+                    found.add("not_given")
+                elif not name.middles:
+                    found.add("one_sided")
+                elif all(_middle_agrees(w, name.middles) for w in left):
+                    found.add("agrees")
+                else:
+                    found.add("differs")
+    for outcome in ("agrees", "not_given", "one_sided", "differs"):
+        if outcome in found:
+            return outcome
+    return "not_compared"
+
+
+def _middle_status(words: List[str], mrn: str, people: Dict[str, List[OSFName]]) -> str:
+    """The best :func:`middle_name_check` outcome over an MRN's OSF names."""
+    outcomes = {middle_name_check(words, name) for name in people.get(mrn, [])}
+    for outcome in ("agrees", "not_given", "one_sided", "differs"):
+        if outcome in outcomes:
+            return outcome
+    return "not_compared"
+
+
+def _match_by_words(
+    words: List[str], people: Dict[str, List[OSFName]], by_first: Dict[str, Set[str]]
+) -> Set[str]:
+    """MRNs whose first and last names are among ``words`` in any order, with
+    every other word a matching middle name (or no other words)."""
+    candidates = set().union(*(by_first.get(w, set()) for w in words)) if words else set()
+    return {m for m in candidates if _middle_status(words, m, people) in ("agrees", "not_given")}
+
+
+def _people(names: Dict[str, Set[str]]) -> Tuple[Dict[str, List[OSFName]], Dict[str, Set[str]]]:
+    """MRN -> parsed OSF names, and first name -> MRNs."""
+    people = {mrn: [OSFName(n) for n in ns if "," in n] for mrn, ns in names.items()}
+    by_first: Dict[str, Set[str]] = defaultdict(set)
+    for mrn, parsed in people.items():
+        for name in parsed:
+            for first in name.firsts:
+                by_first[first].add(mrn)
+    return people, by_first
+
+
 def _find_column(columns: Iterable[str], name: str) -> Optional[str]:
     for column in columns:
         if column.strip().lower() == name:
@@ -154,8 +262,22 @@ def _find_column(columns: Iterable[str], name: str) -> Optional[str]:
 
 def _osf_name_index(osf_root: Path, config_path: Path) -> Dict[NameKey, Set[str]]:
     """Maps (last, first) to MRNs, from every OSF table that has ``pat_name``."""
-    tables = yaml.safe_load(config_path.read_text())["tables"]
+    return _index_names(_osf_names(osf_root, config_path))
+
+
+def _index_names(names: Dict[str, Set[str]]) -> Dict[NameKey, Set[str]]:
     index: Dict[NameKey, Set[str]] = defaultdict(set)
+    for mrn, pat_names in names.items():
+        for name in pat_names:
+            for key in osf_name_keys(name):
+                index[key].add(mrn)
+    return index
+
+
+def _osf_names(osf_root: Path, config_path: Path) -> Dict[str, Set[str]]:
+    """Maps MRN to its ``pat_name`` values, from every OSF table that has one."""
+    tables = yaml.safe_load(config_path.read_text())["tables"]
+    names: Dict[str, Set[str]] = defaultdict(set)
     for cfg in tables.values():
         if "pat_name" not in cfg.get("attributes", []) or not cfg.get("patient_id"):
             continue
@@ -171,10 +293,9 @@ def _osf_name_index(osf_root: Path, config_path: Path) -> Dict[NameKey, Set[str]
             path, usecols=[name_col, mrn_col], dtype=str, keep_default_na=False
         ).drop_duplicates()
         for name, mrn in zip(pairs[name_col], pairs[mrn_col]):
-            if mrn.strip():
-                for key in osf_name_keys(name):
-                    index[key].add(mrn.strip())
-    return index
+            if mrn.strip() and name.strip():
+                names[mrn.strip()].add(name.strip())
+    return names
 
 
 def parse_date(value: Optional[str]) -> Optional[date]:
@@ -241,23 +362,47 @@ def _resolve_dexcom(
     dob: Optional[date],
     births: Dict[str, Set[date]],
     by_last: Dict[str, Set[str]],
+    words: Optional[List[str]] = None,
+    people: Optional[Dict[str, List[OSFName]]] = None,
+    by_first: Optional[Dict[str, Set[str]]] = None,
 ) -> Tuple[Optional[str], str]:
     """Picks the MRN for a Dexcom file from its name matches and birth date.
 
     Returns the MRN (or None) and a status: ``matched_dob_agrees``,
     ``matched_dob_unchecked`` (no birth date on one side),
     ``matched_by_dob`` (birth date picked one of several name matches),
-    ``matched_by_last_name_and_dob`` (first name differs), or, with no MRN,
-    ``dob_mismatch``, ``ambiguous`` or ``unmatched``.
+    ``matched_by_middle_name`` (middle name picked one of several),
+    ``matched_by_name_words`` (first and last name found in another order or
+    around middle names), ``matched_by_last_name_and_dob`` (first name
+    differs), or, with no MRN, ``dob_mismatch``, ``ambiguous`` or
+    ``unmatched``.
     """
+    words, people, by_first = words or [], people or {}, by_first or {}
+
+    def dob_agrees(mrn: str) -> bool:
+        return dob is not None and dob in births.get(mrn, set())
+
+    def dob_known(mrn: str) -> bool:
+        return dob is not None and bool(births.get(mrn))
+
     if len(mrns) == 1:
         mrn = next(iter(mrns))
-        if dob is None or not births.get(mrn):
+        if not dob_known(mrn):
             return mrn, "matched_dob_unchecked"
-        return (mrn, "matched_dob_agrees") if dob in births[mrn] else (None, "dob_mismatch")
+        return (mrn, "matched_dob_agrees") if dob_agrees(mrn) else (None, "dob_mismatch")
     if mrns:
-        same = {m for m in mrns if dob is not None and dob in births.get(m, set())}
-        return (next(iter(same)), "matched_by_dob") if len(same) == 1 else (None, "ambiguous")
+        same = {m for m in mrns if dob_agrees(m)}
+        if len(same) == 1:
+            return next(iter(same)), "matched_by_dob"
+        # Birth date didn't decide: let the middle name choose among the rest.
+        pool = same or {m for m in mrns if not dob_known(m)}
+        agree = {m for m in pool if _middle_status(words, m, people) == "agrees"}
+        if len(agree) == 1:
+            return next(iter(agree)), "matched_by_middle_name"
+        return None, "ambiguous"
+    by_words = {m for m in _match_by_words(words, people, by_first) if not dob_known(m) or dob_agrees(m)}
+    if len(by_words) == 1:
+        return next(iter(by_words)), "matched_by_name_words"
     if dob is not None:
         same = {
             m for last, _ in keys for m in by_last.get(last, set())
@@ -265,7 +410,7 @@ def _resolve_dexcom(
         }
         if len(same) == 1:
             return next(iter(same)), "matched_by_last_name_and_dob"
-    return None, "unmatched"
+    return None, "ambiguous" if by_words else "unmatched"
 
 
 def build_patient_map(
@@ -283,15 +428,26 @@ def build_patient_map(
     - ``patient_map.csv``: ``pat_mrn_id, source, path, interval_start,
       interval_end``, one row per Dexcom file or Glooko interval folder
       matched to exactly one MRN.
-    - ``patient_map_review.csv``: files and folders whose name matched no MRN
-      or several, or whose Dexcom birth date contradicts the OSF one, for
-      checking by hand.
+    - ``patient_map_review.csv``: ``source, path, status, n_mrns,
+      pat_mrn_id``, for checking by hand: files and folders whose name
+      matched no MRN or several, or whose Dexcom birth date contradicts the
+      OSF one (these have no ``pat_mrn_id``), and links whose middle names
+      disagree (status ``linked_middle_name_differs``; these are in the map).
 
-    Dexcom exports carry a birth date, which is checked against
-    ``birth_date`` in the OSF tables. A contradiction keeps the file out of
-    the map; a birth date also picks between several name matches, and
-    rescues a file whose first name doesn't match when last name and birth
-    date identify exactly one patient. Each outcome is counted separately.
+    Names are matched on last and first name, ignoring middle names. Dexcom
+    exports carry a birth date, which is checked against ``birth_date`` in
+    the OSF tables. A contradiction keeps the file out of the map; a birth
+    date also picks between several name matches, and rescues a file whose
+    first name doesn't match when last name and birth date identify exactly
+    one patient.
+
+    Middle names then serve as a second check (see :func:`middle_name_check`):
+    they pick between several name matches the birth date couldn't separate,
+    and allow a match when the first and last names appear in another order
+    or around middle names (``Jane_Marie_Doe``, ``'Jane Doe Marie'``), as
+    long as every other word is a matching middle name or initial. Each
+    outcome is counted separately, and every link's middle-name agreement is
+    counted as ``<source>_middle_name_<outcome>``.
 
     Both files hold paths, and paths contain names: keep ``out_dir`` in
     protected project storage.
@@ -314,7 +470,9 @@ def build_patient_map(
     out = Path(out_dir) if out_dir else osf / GLUCOSE_DIR
     out.mkdir(parents=True, exist_ok=True)
     config = Path(config_path) if config_path else DEFAULT_CONFIG
-    index = _osf_name_index(osf, config)
+    names = _osf_names(osf, config)
+    index = _index_names(names)
+    people, by_first = _people(names)
     counts: Dict[str, int] = {
         "osf_name_keys": len(index),
         "osf_patients_with_names": len(set().union(*index.values())) if index else 0,
@@ -322,16 +480,41 @@ def build_patient_map(
     rows: List[Dict[str, str]] = []
     review: List[Dict[str, object]] = []
 
-    def resolve(source: str, path: Path, keys: Set[NameKey]) -> Optional[str]:
+    def count(key: str) -> None:
+        counts[key] = counts.get(key, 0) + 1
+
+    def check_middle(source: str, path: Path, words: List[str], mrn: str) -> None:
+        outcome = _middle_status(words, mrn, people)
+        count(f"{source}_middle_name_{outcome}")
+        if outcome == "differs":
+            review.append({"source": source, "path": str(path),
+                           "status": "linked_middle_name_differs", "n_mrns": 1,
+                           "pat_mrn_id": mrn})
+
+    def resolve_glooko(path: Path, keys: Set[NameKey], words: List[str]) -> Optional[str]:
         mrns = _match(keys, index)
-        status = "matched" if len(mrns) == 1 else "ambiguous" if mrns else "unmatched"
-        counts[f"{source}_{status}"] = counts.get(f"{source}_{status}", 0) + 1
-        if status != "matched":
-            review.append(
-                {"source": source, "path": str(path), "status": status, "n_mrns": len(mrns)}
-            )
+        mrn, status = None, "ambiguous" if mrns else "unmatched"
+        if len(mrns) == 1:
+            mrn, status = next(iter(mrns)), "matched"
+        elif mrns:
+            agree = {m for m in mrns if _middle_status(words, m, people) == "agrees"}
+            if len(agree) == 1:
+                mrn, status = next(iter(agree)), "matched_by_middle_name"
+        else:
+            by_words = _match_by_words(words, people, by_first)
+            if len(by_words) == 1:
+                mrn, status = next(iter(by_words)), "matched_by_name_words"
+            elif by_words:
+                mrns = by_words
+        count(f"glooko_{status}")
+        if mrn is None:
+            review.append({"source": "glooko", "path": str(path), "status": status,
+                           "n_mrns": len(mrns), "pat_mrn_id": ""})
             return None
-        return next(iter(mrns))
+        if status != "matched":
+            count("glooko_matched")
+        check_middle("glooko", path, words, mrn)
+        return mrn
 
     if dexcom_dir:
         births = _osf_birth_dates(osf, config)
@@ -347,16 +530,20 @@ def build_patient_map(
             except Exception:  # noqa: BLE001 - an unreadable file just has no DOB
                 dob = None
             counts["dexcom_files_with_dob"] = counts.get("dexcom_files_with_dob", 0) + (dob is not None)
+            words = dexcom_name_words(str(path))
             name_mrns = _match(keys, index)
-            mrn, status = _resolve_dexcom(name_mrns, keys, dob, births, by_last)
-            counts[f"dexcom_{status}"] = counts.get(f"dexcom_{status}", 0) + 1
+            mrn, status = _resolve_dexcom(
+                name_mrns, keys, dob, births, by_last, words, people, by_first
+            )
+            count(f"dexcom_{status}")
             if mrn:
-                counts["dexcom_matched"] = counts.get("dexcom_matched", 0) + 1
+                count("dexcom_matched")
+                check_middle("dexcom", path, words, mrn)
                 rows.append({"pat_mrn_id": mrn, "source": "dexcom", "path": str(path),
                              "interval_start": "", "interval_end": ""})
             else:
                 review.append({"source": "dexcom", "path": str(path), "status": status,
-                               "n_mrns": len(name_mrns)})
+                               "n_mrns": len(name_mrns), "pat_mrn_id": ""})
 
     if glooko_root:
         folders = 0
@@ -368,7 +555,9 @@ def build_patient_map(
             if not intervals:
                 continue
             folders += 1
-            mrn = resolve("glooko", folder, glooko_name_keys(folder.name))
+            mrn = resolve_glooko(
+                folder, glooko_name_keys(folder.name), glooko_name_words(folder.name)
+            )
             if mrn:
                 for path, m in intervals:
                     rows.append({"pat_mrn_id": mrn, "source": "glooko", "path": str(path),
@@ -378,7 +567,7 @@ def build_patient_map(
 
     patient_map = pd.DataFrame(rows, columns=_MAP_COLUMNS)
     patient_map.to_csv(out / PATIENT_MAP, index=False)
-    pd.DataFrame(review, columns=["source", "path", "status", "n_mrns"]).to_csv(
+    pd.DataFrame(review, columns=["source", "path", "status", "n_mrns", "pat_mrn_id"]).to_csv(
         out / MAP_REVIEW, index=False
     )
     counts["map_rows"] = len(patient_map)

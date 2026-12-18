@@ -329,3 +329,83 @@ class TestCheckGlookoTimes:
         assert stats["bad_shapes"] == [("a 99", 1)]
         assert report["carbs"]["files_empty"] == 1
         assert "garbage" not in repr(report)
+
+
+@pytest.fixture(scope="module")
+def middle_linked(tmp_path_factory):
+    base = tmp_path_factory.mktemp("middle")
+    osf = base / "osf"
+    _write_csv(osf / "RITM0187468_json7_BasePop_With_Race_Eth.csv",
+               ["PAT_MRN_ID", "PAT_NAME", "BIRTH_DATE"], [
+                   ["A1", "DOE,JANE MARIE", "1990-01-01"],
+                   ["A2", "DOE,JANE ANN", "1991-01-01"],  # same first and last name
+                   ["A3", "PARK,LEE", "1980-01-01"],
+                   ["A4", "GARCIA LOPEZ,MARIA", "1970-01-01"],
+                   ["A5", "ROE,ANN BETH", "1960-01-01"],
+               ])
+    dexcom = base / "dexcom"
+
+    def export(name, dob=None):
+        rows = [_dexcom_row(1, "2024-01-01T00:00:00", "EGV", glucose="100")]
+        if dob:
+            rows.insert(0, _dexcom_row(0, "", "DateOfBirth", info=dob))
+        _write_csv(dexcom / f"Clarity_Export_1_{name}_2024-01-01_1.csv", DEXCOM_HEADER, rows)
+
+    export("Doe_Jane_Marie")  # no birth date: middle name picks A1
+    export("Jane_Ann_Doe", "1991-01-01")  # first-middle-last order: A2
+    export("Doe_Jane_Beth")  # middle name fits neither
+    export("Park_Lee_Q", "1980-01-01")  # middle name on one side only
+
+    glooko = base / "glooko"
+    for folder in ["'Jane Doe Marie'", "'Jane M Doe'", "'Maria Garcia'",
+                   "'Ann Zoe Roe'", "'Jane Q Doe'"]:
+        (glooko / folder / "01.01.2024-03.31.2024").mkdir(parents=True)
+    counts = build_patient_map(str(osf), str(dexcom), str(glooko))
+    out = osf / "glucose"
+    return (counts, pd.read_csv(out / "patient_map.csv", dtype=str),
+            pd.read_csv(out / "patient_map_review.csv", dtype=str, keep_default_na=False))
+
+
+class TestMiddleNames:
+    """Middle names as a second check, on invented names."""
+
+    def test_middle_name_check(self):
+        from pyhealth.datasets.osf_dka_glucose import OSFName, middle_name_check
+
+        jane = OSFName("DOE,JANE MARIE")
+        assert middle_name_check(["DOE", "JANE", "MARIE"], jane) == "agrees"
+        assert middle_name_check(["JANE", "M", "DOE"], jane) == "agrees"
+        assert middle_name_check(["JANE", "DOE"], jane) == "not_given"
+        assert middle_name_check(["JANE", "ANN", "DOE"], jane) == "differs"
+        assert middle_name_check(["JANE", "ROE"], jane) == "not_compared"
+        assert middle_name_check(["LEE", "Q", "PARK"], OSFName("PARK,LEE")) == "one_sided"
+        assert middle_name_check(["MARIA", "GARCIA"], OSFName("GARCIA LOPEZ,MARIA")) == "not_given"
+        assert middle_name_check(["MARYJANE", "DOE"], OSFName("DOE,MARY JANE")) == "not_given"
+
+    def test_dexcom(self, middle_linked):
+        counts, pmap, review = middle_linked
+        assert counts["dexcom_matched_by_middle_name"] == 1
+        assert counts["dexcom_matched_by_name_words"] == 1
+        assert counts["dexcom_matched_dob_agrees"] == 1
+        assert counts["dexcom_ambiguous"] == 1
+        assert counts["dexcom_matched"] == 3
+        assert sorted(pmap.loc[pmap["source"] == "dexcom", "pat_mrn_id"]) == ["A1", "A2", "A3"]
+        assert counts["dexcom_middle_name_one_sided"] == 1
+
+    def test_glooko(self, middle_linked):
+        counts, pmap, review = middle_linked
+        glooko = dict(zip(pmap.loc[pmap["source"] == "glooko", "path"].map(
+            lambda p: Path(p).parent.name), pmap.loc[pmap["source"] == "glooko", "pat_mrn_id"]))
+        assert glooko == {"'Jane Doe Marie'": "A1", "'Jane M Doe'": "A1",
+                          "'Maria Garcia'": "A4", "'Ann Zoe Roe'": "A5"}
+        assert counts["glooko_matched_by_name_words"] == 2
+        assert counts["glooko_matched_by_middle_name"] == 1
+        assert counts["glooko_matched"] == 4
+        assert counts["glooko_ambiguous"] == 1
+        assert counts["glooko_middle_name_differs"] == 1
+
+    def test_review_flags_differing_middle_names(self, middle_linked):
+        _, _, review = middle_linked
+        flagged = review[review["status"] == "linked_middle_name_differs"]
+        assert list(flagged["pat_mrn_id"]) == ["A5"]
+        assert set(review.loc[review["status"] == "ambiguous", "pat_mrn_id"]) == {""}
