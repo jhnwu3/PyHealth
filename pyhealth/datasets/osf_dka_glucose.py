@@ -354,6 +354,14 @@ def dexcom_birth_date(path: str) -> Optional[date]:
     return None
 
 
+def _safe_birth_date(path: str) -> Optional[date]:
+    """:func:`dexcom_birth_date`, or None if the file can't be read."""
+    try:
+        return dexcom_birth_date(path)
+    except Exception:  # noqa: BLE001 - an unreadable file just has no DOB
+        return None
+
+
 def _match(keys: Set[NameKey], index: Dict[NameKey, Set[str]]) -> Set[str]:
     return set().union(*(index.get(key, set()) for key in keys))
 
@@ -426,6 +434,7 @@ def build_patient_map(
     out_dir: Optional[str] = None,
     reference_map: Optional[str] = None,
     config_path: Optional[str] = None,
+    workers: int = 1,
 ) -> Dict[str, int]:
     """Matches Dexcom files and Glooko folders to OSF patients by name.
 
@@ -467,6 +476,7 @@ def build_patient_map(
         reference_map: Optional earlier mapping CSV with ``pat_mrn_id``,
             ``dexcom folder`` and ``glooko folder`` columns, to compare with.
         config_path: OSF YAML config. Defaults to the bundled one.
+        workers: Processes reading Dexcom birth dates in parallel.
 
     Returns:
         Counts only: patients, files and folders matched, unmatched and
@@ -529,12 +539,9 @@ def build_patient_map(
             by_last[last] |= mrns
         files = sorted(p for p in Path(dexcom_dir).glob("*.csv") if p.is_file())
         counts["dexcom_files"] = len(files)
-        for path in files:
+        dobs = _ordered_map(_safe_birth_date, [str(p) for p in files], workers)
+        for path, dob in zip(files, dobs):
             keys = dexcom_name_keys(str(path))
-            try:
-                dob = dexcom_birth_date(str(path))
-            except Exception:  # noqa: BLE001 - an unreadable file just has no DOB
-                dob = None
             counts["dexcom_files_with_dob"] = counts.get("dexcom_files_with_dob", 0) + (dob is not None)
             words = dexcom_name_words(str(path))
             name_mrns = _match(keys, index)
@@ -826,7 +833,112 @@ def _time_column(columns: List[str]) -> Optional[str]:
     return None
 
 
-def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str, object]:
+def _ordered_map(fn, items: List, workers: int) -> Iterable:
+    """``map(fn, items)``, in order, over ``workers`` processes when above 1.
+
+    Uses fresh ("spawn") worker processes, so nothing the parent has set up
+    (Polars or torch threads) is copied into them.
+    """
+    if workers <= 1 or len(items) <= 1:
+        yield from map(fn, items)
+        return
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=min(workers, len(items)), mp_context=context) as pool:
+        yield from pool.map(fn, items, chunksize=1)
+
+
+def _dexcom_patient(job: Tuple[str, List[str]]):
+    """Reads one patient's Dexcom files: (merged frame or None, counts, failures)."""
+    mrn, paths = job
+    counts: Counter = Counter()
+    failures, frames = [], []
+    for path in paths:
+        try:
+            frame, bad = _read_dexcom(path)
+        except Exception as error:  # noqa: BLE001 - record and continue
+            failures.append({"path": path, "error": type(error).__name__})
+            counts["dexcom_files_failed"] += 1
+            continue
+        counts["dexcom_files_read"] += 1
+        counts["dexcom_bad_timestamps"] += bad
+        frames.append(frame)
+    if not frames:
+        return None, counts, failures
+    merged = pd.concat(frames, ignore_index=True).assign(pat_mrn_id=mrn)
+    before = len(merged)
+    merged = merged.reindex(columns=DEXCOM_OUTPUT).drop_duplicates()
+    counts["dexcom_duplicate_rows"] += before - len(merged)
+    return merged, counts, failures
+
+
+def _glooko_folder(job: Tuple[str, str, str, str]):
+    """Headers of every CSV in one Glooko interval folder.
+
+    Returns (entries, counts, failures); each entry is ``(kind, mrn, start,
+    end, path, columns)``.
+    """
+    mrn, start, end, folder = job
+    counts: Counter = Counter()
+    failures, entries = [], []
+    for path in sorted(Path(folder).rglob("*.csv")):
+        try:
+            header = _glooko_header(path)
+        except Exception as error:  # noqa: BLE001
+            failures.append({"path": str(path), "error": type(error).__name__})
+            counts["glooko_files_failed"] += 1
+            continue
+        if not header:
+            counts["glooko_files_empty"] += 1
+            continue
+        entries.append((_glooko_kind(path), mrn, start, end, str(path), glooko_columns(header)))
+    return entries, counts, failures
+
+
+def _glooko_patient(job):
+    """Reads one patient's files of one Glooko kind: (frame or None, counts, failures)."""
+    kind, mrn, entries, data_columns, time_col = job
+    counts: Counter = Counter()
+    failures, frames = [], []
+    for start, end, path, columns in entries:
+        try:
+            frame = pd.read_csv(
+                path, skiprows=2, header=None, names=columns, index_col=False,
+                dtype=str, keep_default_na=False, encoding="utf-8-sig",
+                encoding_errors="replace", on_bad_lines="skip",
+            )
+        except pd.errors.EmptyDataError:
+            counts["glooko_files_empty"] += 1
+            continue
+        except Exception as error:  # noqa: BLE001
+            failures.append({"path": path, "error": type(error).__name__})
+            counts["glooko_files_failed"] += 1
+            continue
+        counts["glooko_files_read"] += 1
+        frames.append(frame.assign(interval_start=start, interval_end=end))
+    if not frames:
+        return None, counts, failures
+    merged = pd.concat(frames, ignore_index=True).assign(pat_mrn_id=mrn)
+    if time_col and time_col in merged:
+        raw = merged[time_col].fillna("").astype(str).str.strip()
+        parsed, fallback = parse_glooko_times(raw)
+        counts[f"glooko_{kind}_fallback_time"] += int(fallback.sum())
+        counts[f"glooko_{kind}_missing_time"] += int((raw == "").sum())
+        counts[f"glooko_{kind}_bad_time"] += int(((raw != "") & parsed.isna()).sum())
+        keep = parsed.notna()
+        merged = merged[keep].copy()
+        merged[time_col] = parsed[keep].dt.strftime(GLOOKO_TIME_FORMAT)
+    before = len(merged)
+    merged = merged.drop_duplicates(subset=["pat_mrn_id", *[c for c in data_columns if c in merged]])
+    counts["glooko_duplicate_rows"] += before - len(merged)
+    return merged, counts, failures
+
+
+def prepare_osf_glucose(
+    out_dir: str, map_csv: Optional[str] = None, workers: int = 1
+) -> Dict[str, object]:
     """Flattens the mapped Dexcom and Glooko files into MRN-keyed CSVs.
 
     Writes to ``out_dir``:
@@ -852,6 +964,8 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
     Args:
         out_dir: Directory holding ``patient_map.csv``; outputs go here too.
         map_csv: Patient map. Defaults to ``<out_dir>/patient_map.csv``.
+        workers: Processes reading files in parallel, one patient at a time.
+            Outputs are the same for any number of workers.
 
     Returns:
         Counts only (files read and failed, rows written and dropped per
@@ -862,48 +976,31 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
     counts: Dict[str, int] = defaultdict(int)
     failures: List[Dict[str, str]] = []
 
+    def collect(result_counts: Counter, result_failures: List[Dict[str, str]]) -> None:
+        for key, value in result_counts.items():
+            counts[key] += value
+        failures.extend(result_failures)
+
     # Dexcom: one output, fixed columns.
     dexcom = patient_map[patient_map["source"] == "dexcom"]
     output = _CsvOutput(out / DEXCOM_EVENTS, DEXCOM_OUTPUT)
-    for mrn, group in dexcom.groupby("pat_mrn_id", sort=True):
-        frames = []
-        for path in group["path"]:
-            try:
-                frame, bad = _read_dexcom(path)
-            except Exception as error:  # noqa: BLE001 - record and continue
-                failures.append({"path": path, "error": type(error).__name__})
-                counts["dexcom_files_failed"] += 1
-                continue
-            counts["dexcom_files_read"] += 1
-            counts["dexcom_bad_timestamps"] += bad
-            frames.append(frame)
-        if frames:
-            merged = pd.concat(frames, ignore_index=True).assign(pat_mrn_id=mrn)
-            before = len(merged)
-            merged = merged.reindex(columns=DEXCOM_OUTPUT).drop_duplicates()
-            counts["dexcom_duplicate_rows"] += before - len(merged)
-            output.append(merged)
+    jobs = [(mrn, list(group["path"])) for mrn, group in dexcom.groupby("pat_mrn_id", sort=True)]
+    for frame, result_counts, result_failures in _ordered_map(_dexcom_patient, jobs, workers):
+        collect(result_counts, result_failures)
+        if frame is not None:
+            output.append(frame)
     output.finish()
     counts["dexcom_events_rows"] = output.rows
 
     # Glooko pass 1: find every file and the union of columns per kind.
     glooko = patient_map[patient_map["source"] == "glooko"]
-    files: Dict[str, List[Tuple[str, str, str, Path, List[str]]]] = defaultdict(list)
+    files: Dict[str, Dict[str, list]] = defaultdict(lambda: defaultdict(list))
     kind_columns: Dict[str, List[str]] = defaultdict(list)
-    for row in glooko.itertuples():
-        for path in sorted(Path(row.path).rglob("*.csv")):
-            try:
-                header = _glooko_header(path)
-            except Exception as error:  # noqa: BLE001
-                failures.append({"path": str(path), "error": type(error).__name__})
-                counts["glooko_files_failed"] += 1
-                continue
-            if not header:
-                counts["glooko_files_empty"] += 1
-                continue
-            kind = _glooko_kind(path)
-            columns = glooko_columns(header)
-            files[kind].append((row.pat_mrn_id, row.interval_start, row.interval_end, path, columns))
+    jobs = [(r.pat_mrn_id, r.interval_start, r.interval_end, r.path) for r in glooko.itertuples()]
+    for entries, result_counts, result_failures in _ordered_map(_glooko_folder, jobs, workers):
+        collect(result_counts, result_failures)
+        for kind, mrn, start, end, path, columns in entries:
+            files[kind][mrn].append((start, end, path, columns))
             kind_columns[kind].extend(c for c in columns if c not in kind_columns[kind])
 
     # Glooko pass 2: write each kind, one patient at a time.
@@ -918,44 +1015,11 @@ def prepare_osf_glucose(out_dir: str, map_csv: Optional[str] = None) -> Dict[str
             out / f"glooko_{kind}.csv",
             ["pat_mrn_id", *data_columns, "interval_start", "interval_end"],
         )
-        by_patient: Dict[str, list] = defaultdict(list)
-        for entry in files[kind]:
-            by_patient[entry[0]].append(entry)
-        for mrn in sorted(by_patient):
-            frames = []
-            for _, start, end, path, columns in by_patient[mrn]:
-                try:
-                    frame = pd.read_csv(
-                        path, skiprows=2, header=None, names=columns, index_col=False,
-                        dtype=str, keep_default_na=False, encoding="utf-8-sig",
-                        encoding_errors="replace", on_bad_lines="skip",
-                    )
-                except pd.errors.EmptyDataError:
-                    counts["glooko_files_empty"] += 1
-                    continue
-                except Exception as error:  # noqa: BLE001
-                    failures.append({"path": str(path), "error": type(error).__name__})
-                    counts["glooko_files_failed"] += 1
-                    continue
-                counts["glooko_files_read"] += 1
-                frames.append(frame.assign(interval_start=start, interval_end=end))
-            if frames:
-                merged = pd.concat(frames, ignore_index=True).assign(pat_mrn_id=mrn)
-                if time_col and time_col in merged:
-                    raw = merged[time_col].fillna("").astype(str).str.strip()
-                    parsed, fallback = parse_glooko_times(raw)
-                    counts[f"glooko_{kind}_fallback_time"] += int(fallback.sum())
-                    counts[f"glooko_{kind}_missing_time"] += int((raw == "").sum())
-                    counts[f"glooko_{kind}_bad_time"] += int(((raw != "") & parsed.isna()).sum())
-                    keep = parsed.notna()
-                    merged = merged[keep].copy()
-                    merged[time_col] = parsed[keep].dt.strftime(GLOOKO_TIME_FORMAT)
-                before = len(merged)
-                merged = merged.drop_duplicates(
-                    subset=["pat_mrn_id", *[c for c in data_columns if c in merged]]
-                )
-                counts["glooko_duplicate_rows"] += before - len(merged)
-                output.append(merged)
+        jobs = [(kind, mrn, files[kind][mrn], data_columns, time_col) for mrn in sorted(files[kind])]
+        for frame, result_counts, result_failures in _ordered_map(_glooko_patient, jobs, workers):
+            collect(result_counts, result_failures)
+            if frame is not None:
+                output.append(frame)
         output.finish()
         counts[f"glooko_{kind}_rows"] = output.rows
 

@@ -194,6 +194,8 @@ def write_osf_config(
         formats only.
     """
     root_path = Path(root)
+    if not root_path.is_dir():  # don't create folders under a mistyped root
+        raise FileNotFoundError(f"OSF root is not a directory: {root}")
     derived = Path(derived_dir) if derived_dir else root_path / GLUCOSE_DIR
     derived.mkdir(parents=True, exist_ok=True)
     times = {**EVENT_TIMES, **(event_times or {})}
@@ -280,6 +282,7 @@ def prepare_osf_dka(
     rebuild: bool = False,
     event_times: Optional[Dict[str, str]] = None,
     keep_columns: Sequence[str] = (),
+    workers: int = 1,
 ) -> Dict[str, object]:
     """Links, flattens and configures the OSF DKA data, redoing only stale steps.
 
@@ -299,6 +302,7 @@ def prepare_osf_dka(
         rebuild: Redo every step.
         event_times: See :func:`write_osf_config`.
         keep_columns: See :func:`write_osf_config`.
+        workers: Processes reading the glucose files in parallel.
 
     Returns:
         ``config`` (the path) and, for each step that ran, its counts under
@@ -306,6 +310,8 @@ def prepare_osf_dka(
         only.
     """
     root_path = Path(root)
+    if not root_path.is_dir():  # don't create folders under a mistyped root
+        raise FileNotFoundError(f"OSF root is not a directory: {root}")
     derived = Path(derived_dir) if derived_dir else root_path / GLUCOSE_DIR
     derived.mkdir(parents=True, exist_ok=True)
     result: Dict[str, object] = {}
@@ -313,7 +319,9 @@ def prepare_osf_dka(
     map_path = derived / PATIENT_MAP
     if (dexcom_dir or glooko_root) and (rebuild or not map_path.exists()):
         logger.info("Linking glucose exports to MRNs")
-        result["map"] = build_patient_map(str(root_path), dexcom_dir, glooko_root, str(derived))
+        result["map"] = build_patient_map(
+            str(root_path), dexcom_dir, glooko_root, str(derived), workers=workers
+        )
 
     glucose = [derived / DEXCOM_EVENTS, *derived.glob("glooko_*.csv")]
     if map_path.exists() and (
@@ -321,7 +329,7 @@ def prepare_osf_dka(
         or map_path.stat().st_mtime > _mtime(glucose)
     ):
         logger.info("Flattening glucose exports")
-        result["glucose"] = prepare_osf_glucose(str(derived))
+        result["glucose"] = prepare_osf_glucose(str(derived), workers=workers)
         glucose = [derived / DEXCOM_EVENTS, *derived.glob("glooko_*.csv")]
 
     config_path = derived / GENERATED_CONFIG

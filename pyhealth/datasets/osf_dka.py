@@ -98,6 +98,8 @@ class OSFDKADataset(BaseDataset):
         event_times: Event-time column per table, overriding
             :data:`~pyhealth.datasets.osf_dka_config.EVENT_TIMES`.
         keep_columns: Identifier columns to load anyway, e.g. ``["pat_name"]``.
+        prepare_workers: Processes reading glucose files during preparation.
+            Defaults to ``num_workers`` (a BaseDataset argument), else 1.
         **kwargs: Passed to :class:`~pyhealth.datasets.BaseDataset`, e.g.
             ``cache_dir``, ``num_workers`` and ``dev``. Pass ``cache_dir``
             inside your project's protected storage: the cache holds
@@ -135,6 +137,7 @@ class OSFDKADataset(BaseDataset):
         rebuild: bool = False,
         event_times: Optional[Dict[str, str]] = None,
         keep_columns: Sequence[str] = (),
+        prepare_workers: Optional[int] = None,
         **kwargs,
     ) -> None:
         #: What preparation did on this call: counts per step that ran
@@ -146,13 +149,14 @@ class OSFDKADataset(BaseDataset):
                 self.preparation = prepare_osf_dka(
                     root, dexcom_dir, glooko_root, derived_dir, rebuild,
                     event_times, keep_columns,
+                    workers=prepare_workers or kwargs.get("num_workers") or 1,
                 )
                 config_path = self.preparation["config"]
                 for step in ("map", "glucose"):
                     if step in self.preparation:
                         logger.info("OSF DKA %s step: %s", step, self.preparation[step])
             except OSError as error:
-                if dexcom_dir or glooko_root or rebuild:
+                if dexcom_dir or glooko_root or rebuild or not Path(root).is_dir():
                     raise  # preparation was asked for: don't silently skip it
                 logger.warning(
                     "Could not prepare the OSF DKA data (%s); using the bundled config",

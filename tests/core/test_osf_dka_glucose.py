@@ -437,3 +437,20 @@ class TestMiddleNames:
         flagged = review[review["status"] == "linked_middle_name_differs"]
         assert list(flagged["pat_mrn_id"]) == ["A5"]
         assert set(review.loc[review["status"] == "ambiguous", "pat_mrn_id"]) == {""}
+
+
+def test_parallel_prepare_matches_serial(layout, tmp_path):
+    """Several worker processes write exactly what one process writes."""
+    outputs = {}
+    for workers in (1, 3):
+        out = tmp_path / f"w{workers}"
+        map_counts = build_patient_map(
+            str(layout["osf"]), str(layout["dexcom"]), str(layout["glooko"]), str(out),
+            workers=workers,
+        )
+        prep_counts = prepare_osf_glucose(str(out), workers=workers)
+        files = {p.name: p.read_bytes() for p in sorted(out.glob("*.csv"))
+                 if p.name not in ("patient_map.csv", "patient_map_review.csv", "prepare_review.csv")}
+        outputs[workers] = (map_counts, prep_counts, files)
+    assert outputs[1] == outputs[3]
+    assert "glooko_cgm.csv" in outputs[1][2] and "dexcom_events.csv" in outputs[1][2]
