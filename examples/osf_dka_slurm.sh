@@ -149,8 +149,24 @@ submit() {  # submit <partition> <gpu 0|1> <cpus> <dependency> <prepare> <run ar
         echo "DRYRUN"
         return
     fi
-    mkdir -p "$OSF_LOGS"
-    printf '%s\n' "$script" | sbatch --parsable "${opts[@]}" --output="$OSF_LOGS/%x_%j.out"
+    # Submit a file, not stdin: Nightingale's sbatch is a wrapper that doesn't
+    # pass a piped script through ("Batch script is empty!"). The file also
+    # records exactly what ran.
+    mkdir -p "$OSF_LOGS/jobs"
+    local file
+    file="$(mktemp "$OSF_LOGS/jobs/osf_dka_$(date +%Y%m%d-%H%M%S)_XXXXXX")"
+    printf '%s\n' "$script" > "$file"
+    chmod 640 "$file"
+    local out
+    out="$(sbatch --parsable "${opts[@]}" --output="$OSF_LOGS/%x_%j.out" "$file")"
+    # The wrapper may print notices; the job id is the last line (id[;cluster]).
+    out="$(printf '%s\n' "$out" | tail -n 1)"
+    out="${out%%;*}"
+    if [[ ! "$out" =~ ^[0-9]+$ ]]; then
+        echo "sbatch did not return a job id (got: $out); script kept at $file" >&2
+        return 1
+    fi
+    echo "$out"
 }
 
 gpu_flag=0; [[ -n "$gpu" ]] && gpu_flag=1
@@ -163,7 +179,13 @@ if [[ $pipeline -eq 1 ]]; then
     for a in "${run_args[@]}"; do [[ "$a" == "--rebuild" ]] || gpu_args+=("$a"); done
     [[ $gpu_flag -eq 1 ]] || partition=a100x2
     dep="$cpu_job"; [[ $dry_run -eq 1 ]] && dep="CPUJOB"
-    gpu_job=$(submit "$partition" 1 16 "$dep" 0 "${gpu_args[@]}" | tail -n 1)
+    if ! gpu_job=$(submit "$partition" 1 16 "$dep" 0 "${gpu_args[@]}" | tail -n 1); then
+        if [[ $dry_run -eq 0 ]]; then
+            echo "GPU job submission failed; cancelling CPU job $cpu_job" >&2
+            scancel "$cpu_job" || true
+        fi
+        exit 1
+    fi
     [[ $dry_run -eq 1 ]] && exit 0
     echo "Submitted CPU job $cpu_job (prepare + caches), then GPU job $gpu_job on $partition after it succeeds."
     echo "Logs:    $OSF_LOGS/osf_dka_${cpu_job}.out  and  $OSF_LOGS/osf_dka_${gpu_job}.out"
