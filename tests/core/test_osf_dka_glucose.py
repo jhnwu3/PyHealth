@@ -305,6 +305,15 @@ class TestPrepare:
         for name in ("patient_map.csv", "dexcom_events.csv", "glooko_cgm.csv",
                      "osf_dka_generated.yaml"):
             assert (derived / name).exists(), name
+        assert dataset.preparation["map"]["dexcom_matched"] == 4
+        assert dataset.preparation["glucose"]["glooko_cgm_rows"] > 0
+        # A second call finds everything up to date and prepares nothing.
+        again = OSFDKADataset(
+            root=str(layout["osf"]), dexcom_dir=str(layout["dexcom"]),
+            glooko_root=str(layout["glooko"]), derived_dir=str(derived),
+            tables=["dexcom_events"], cache_dir=tmp_path / "cache",
+        )
+        assert set(again.preparation) == {"config"}
         patient = dataset.get_patient("M1")
         assert len(patient.get_events(event_type="dexcom_events")) == 4
         assert patient.get_events(event_type="ritm0187468_json7_basepop_with_race_eth")

@@ -93,7 +93,8 @@ class OSFDKADataset(BaseDataset):
         derived_dir: Where the patient map, glucose tables and config are
             written. Defaults to ``<root>/glucose``. Must be in protected
             storage: the map holds paths, which contain names.
-        rebuild: Redo linking, flattening and the config.
+        rebuild: Redo linking, flattening and the config, as
+            ``examples/osf_dka_prepare_glucose.py`` does.
         event_times: Event-time column per table, overriding
             :data:`~pyhealth.datasets.osf_dka_config.EVENT_TIMES`.
         keep_columns: Identifier columns to load anyway, e.g. ``["pat_name"]``.
@@ -136,17 +137,23 @@ class OSFDKADataset(BaseDataset):
         keep_columns: Sequence[str] = (),
         **kwargs,
     ) -> None:
+        #: What preparation did on this call: counts per step that ran
+        #: (``map``, ``glucose``, ``tables``) and the ``config`` path. Counts,
+        #: formats and column names only.
+        self.preparation: Dict[str, object] = {}
         if config_path is None:
             try:
-                prepared = prepare_osf_dka(
+                self.preparation = prepare_osf_dka(
                     root, dexcom_dir, glooko_root, derived_dir, rebuild,
                     event_times, keep_columns,
                 )
-                config_path = prepared["config"]
+                config_path = self.preparation["config"]
                 for step in ("map", "glucose"):
-                    if step in prepared:
-                        logger.info("OSF DKA %s step: %s", step, prepared[step])
+                    if step in self.preparation:
+                        logger.info("OSF DKA %s step: %s", step, self.preparation[step])
             except OSError as error:
+                if dexcom_dir or glooko_root or rebuild:
+                    raise  # preparation was asked for: don't silently skip it
                 logger.warning(
                     "Could not prepare the OSF DKA data (%s); using the bundled config",
                     type(error).__name__,

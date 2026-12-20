@@ -16,6 +16,13 @@ Examples:
             --cache-dir /projects/<group>/pyhealth_cache \\
             --task sanity
 
+    Prepare (link and flatten the glucose exports, write the config) and run
+    in one call; later calls skip what is up to date::
+
+        python examples/osf_dka_prediction.py --root ... --cache-dir ... \\
+            --dexcom-dir /projects/<group>/unscrubbed_dexom \\
+            --glooko-root /projects/<group>/Glooko --rebuild --task glucose-windows
+
     Train and evaluate::
 
         python examples/osf_dka_prediction.py \\
@@ -58,6 +65,13 @@ def parse_args() -> argparse.Namespace:
         help="Cache directory inside protected project storage.",
     )
     parser.add_argument("--config-path", default=None, help="Optional YAML config override.")
+    parser.add_argument("--dexcom-dir", help="Dexcom exports: link and flatten them if needed.")
+    parser.add_argument("--glooko-root", help="Glooko folders: link and flatten them if needed.")
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Redo linking, flattening and the config before loading.",
+    )
     parser.add_argument(
         "--task", choices=["prediction", "sanity", "glucose-windows"], default="prediction"
     )
@@ -115,10 +129,18 @@ def main() -> None:
         root=args.root,
         tables=task.tables(),
         config_path=args.config_path,
+        dexcom_dir=args.dexcom_dir,
+        glooko_root=args.glooko_root,
+        rebuild=args.rebuild,
         cache_dir=args.cache_dir,
         num_workers=args.num_workers,
         dev=args.dev,
     )
+    for step in ("map", "glucose"):
+        if step in dataset.preparation:
+            print(f"Prepared {step}:")
+            for key, value in dataset.preparation[step].items():
+                print(f"  {key}: {value}")
 
     if args.task == "sanity":
         print_labels("All patients", dataset.set_task(DKASanityCheckOSF()))
