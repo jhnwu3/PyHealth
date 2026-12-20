@@ -1,0 +1,21 @@
+# Conda environment for the OSF DKA scripts, with this checkout of PyHealth
+# (the nightingale branch) installed in editable mode, so pulling the branch
+# updates the code without reinstalling.
+#
+#   conda env create -f examples/osf_dka_environment.yml     # from the repo root
+#   conda activate osf
+#
+# After a change to pyproject.toml's dependencies:
+#   conda env update -n osf -f examples/osf_dka_environment.yml
+#
+# Works on Apple silicon (PyTorch's MPS backend) and on Linux with CUDA; pip
+# picks the right PyTorch build for the machine.
+name: osf
+channels:
+  - conda-forge
+dependencies:
+  - python=3.13
+  - pip
+  - pip:
+      - -e ..
+      - pytest
