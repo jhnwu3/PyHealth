@@ -34,6 +34,12 @@ STAGE_EXIT_CODES = {"setup": 10, "dataset": 11, "task": 12, "model": 13, "train"
 _HINTS = [
     (lambda t, m: "OutOfMemoryError" in t or "CUDA out of memory" in m,
      "GPU out of memory: lower --batch-size, or use a smaller model."),
+    (lambda t, m: "MPS backend out of memory" in m,
+     "Apple GPU out of memory: lower --batch-size, or close other apps using the GPU."),
+    (lambda t, m: "MPS" in m and ("float64" in m or "not currently implemented" in m
+                                  or "not supported" in m),
+     "An operation isn't supported on Apple's GPU: rerun with --device cpu, or set "
+     "PYTORCH_ENABLE_MPS_FALLBACK=1 to run just that operation on the CPU."),
     (lambda t, m: t == "MemoryError",
      "Host out of memory: ask for more with the launcher's --mem, or use fewer --num-workers."),
     (lambda t, m: "Expected 2 unique labels" in m,
@@ -113,7 +119,10 @@ class RunDiagnostics:
                     props = torch.cuda.get_device_properties(i)
                     print(f"  gpu {i}: {props.name}, {props.total_memory / 1e9:.0f} GB")
             else:
-                print("  gpu: none visible to torch")
+                if torch.backends.mps.is_available():
+                    print("  gpu: Apple Metal (MPS)")
+                else:
+                    print("  gpu: none visible to torch")
         except Exception as error:  # noqa: BLE001
             print(f"  gpu check failed ({type(error).__name__})")
         for label, path in check_dirs.items():

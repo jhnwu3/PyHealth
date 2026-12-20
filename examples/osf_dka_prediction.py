@@ -72,6 +72,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dexcom-dir", help="Dexcom exports: link and flatten them if needed.")
     parser.add_argument("--glooko-root", help="Glooko folders: link and flatten them if needed.")
     parser.add_argument(
+        "--derived-dir",
+        help="Where the patient map, glucose tables and config go (default: <root>/glucose).",
+    )
+    parser.add_argument(
+        "--device",
+        default="auto",
+        help="auto (CUDA, then Apple MPS, then CPU), cuda, cuda:N, mps or cpu.",
+    )
+    parser.add_argument(
         "--rebuild",
         action="store_true",
         help="Redo linking, flattening and the config before loading.",
@@ -123,6 +132,17 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def pick_device(choice: str, torch) -> str:
+    """``auto`` picks CUDA, then Apple's Metal (MPS), then CPU."""
+    if choice != "auto":
+        return choice
+    if torch.cuda.is_available():
+        return "cuda:0"
+    if torch.backends.mps.is_available():
+        return "mps"
+    return "cpu"
+
+
 def print_labels(name: str, dataset) -> None:
     counts = Counter(int(sample["label"].item()) for sample in dataset)
     total = sum(counts.values())
@@ -139,7 +159,7 @@ def main() -> None:
     with diag.stage("setup"):
         diag.environment({
             "root": args.root, "cache dir": args.cache_dir, "log dir": args.log_dir,
-            "glucose dir": str(Path(args.root) / "glucose"),
+            "glucose dir": args.derived_dir or str(Path(args.root) / "glucose"),
             "dexcom dir": args.dexcom_dir, "glooko root": args.glooko_root,
         })
         import torch
@@ -150,7 +170,7 @@ def main() -> None:
         from pyhealth.tasks import DKAGlucoseWindowsOSF, DKAPredictionOSF, DKASanityCheckOSF
         from pyhealth.trainer import Trainer
 
-        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        device = pick_device(args.device, torch)
         print(f"  device: {device}")
         if args.task == "glucose-windows":
             task = DKAGlucoseWindowsOSF(
@@ -164,7 +184,7 @@ def main() -> None:
             task = DKAPredictionOSF(glucose=args.glucose)
             print(f"  task: {task.task_name}")
         if args.train and device == "cpu" and not args.count_only:
-            print("  warning: training on CPU; use the launcher's --gpu for a GPU job")
+            print("  warning: training on CPU (no CUDA or Apple GPU found)")
 
     with diag.stage("dataset"):
         dataset = OSFDKADataset(
@@ -173,6 +193,7 @@ def main() -> None:
             config_path=args.config_path,
             dexcom_dir=args.dexcom_dir,
             glooko_root=args.glooko_root,
+            derived_dir=args.derived_dir,
             rebuild=args.rebuild,
             prepare_workers=args.prepare_workers,
             cache_dir=args.cache_dir,
@@ -243,6 +264,8 @@ def main() -> None:
         )
         if device.startswith("cuda"):
             print(f"  peak GPU memory: {torch.cuda.max_memory_allocated() / 1e9:.1f} GB")
+        elif device == "mps":
+            print(f"  Apple GPU memory in use: {torch.mps.driver_allocated_memory() / 1e9:.1f} GB")
 
     with diag.stage("evaluate"):
         results = trainer.evaluate(
