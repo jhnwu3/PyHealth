@@ -76,6 +76,11 @@ def parse_args() -> argparse.Namespace:
         help="Where the patient map, glucose tables and config go (default: <root>/glucose).",
     )
     parser.add_argument(
+        "--output-dir",
+        help="Model checkpoints and the training log (default: <log-dir>/runs, "
+        "or ./output without a log dir).",
+    )
+    parser.add_argument(
         "--device",
         default="auto",
         help="auto (CUDA, then Apple MPS, then CPU), cuda, cuda:N, mps or cpu.",
@@ -250,9 +255,15 @@ def main() -> None:
         print(f"  smoke batch ok: loss {float(out['loss']):.4f}")
 
     with diag.stage("train"):
+        # Checkpoints and the training log are trained on patient data: keep
+        # them with it, not in ./output of the working directory.
+        output_dir = args.output_dir or (
+            str(Path(args.log_dir) / "runs") if args.log_dir else None
+        )
         trainer = Trainer(
             model=model,
             device=device,
+            output_path=output_dir,
             metrics=["pr_auc", "roc_auc", "accuracy", "f1"],
         )
         trainer.train(
@@ -262,6 +273,8 @@ def main() -> None:
             monitor="roc_auc",
             optimizer_params={"lr": args.lr},
         )
+        if trainer.exp_path:
+            print(f"  checkpoints and training log: {trainer.exp_path}")
         if device.startswith("cuda"):
             print(f"  peak GPU memory: {torch.cuda.max_memory_allocated() / 1e9:.1f} GB")
         elif device == "mps":
