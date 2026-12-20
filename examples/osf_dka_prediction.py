@@ -16,6 +16,13 @@ Examples:
             --cache-dir /projects/<group>/pyhealth_cache \\
             --task sanity
 
+    Cohort counts, one row per patient: how many have CGM, their DKA rate,
+    whether the first DKA falls before, during or after their CGM data, and
+    how many DKAs have enough glucose before them to make positive windows::
+
+        python examples/osf_dka_prediction.py --root ... --cache-dir ... \\
+            --task cohort --window-days 14 --horizon-days 30
+
     Prepare (link and flatten the glucose exports, write the config) and run
     in one call; later calls skip what is up to date::
 
@@ -91,7 +98,11 @@ def parse_args() -> argparse.Namespace:
         help="Redo linking, flattening and the config before loading.",
     )
     parser.add_argument(
-        "--task", choices=["prediction", "sanity", "glucose-windows"], default="prediction"
+        "--task",
+        choices=["prediction", "sanity", "glucose-windows", "cohort"],
+        default="prediction",
+        help="cohort: one row per patient, prints CGM and DKA-timing counts "
+             "(same --window-days and --horizon-days as glucose-windows).",
     )
     parser.add_argument("--window-days", type=int, default=14,
                         help="glucose-windows: days of CGM input.")
@@ -157,6 +168,48 @@ def print_labels(name: str, dataset) -> None:
         print(f"  label {label}: {counts[label]} ({share:.1f}%)")
 
 
+def print_cohort(stats: dict) -> None:
+    """Prints :func:`summarize_cohort` counts, with shares where they help."""
+    def share(n, d):
+        return f"{n} / {d} ({100 * n / d:.1f}%)" if d else f"{n} / 0"
+
+    def days(value):
+        return "n/a" if value is None else f"{value:.0f} days"
+
+    s = stats
+    cgm, dka_cgm = s["patients_with_cgm"], s["dka_patients_with_cgm"]
+    print("Cohort:")
+    print(f"  patients: {s['patients']}")
+    print(f"  with CGM readings: {share(cgm, s['patients'])}")
+    print(f"    Dexcom only {s['cgm_dexcom_only']}, Glooko only {s['cgm_glooko_only']}, "
+          f"both {s['cgm_both_sources']}")
+    print(f"    Dexcom rows but no CGM readings: {s['dexcom_rows_but_no_readings']}")
+    print(f"    CGM but no diagnosis/encounter rows: {s['cgm_patients_without_ehr_rows']}")
+    print(f"    CGM per patient: median {days(s['median_cgm_days'])} with readings, "
+          f"{days(s['median_cgm_span_days'])} first to last")
+    print("DKA (any code):")
+    print(f"  all patients: {share(s['dka_patients'], s['patients'])}")
+    print(f"  with CGM: {share(dka_cgm, cgm)}")
+    print(f"  without CGM: {share(s['dka_patients_without_cgm'], s['patients_without_cgm'])}")
+    print("First DKA of CGM patients with DKA:")
+    print(f"  before CGM starts: {share(s['cgm_dka_first_before_cgm'], dka_cgm)}, "
+          f"median {days(s['median_days_first_dka_before_cgm'])} before")
+    print(f"  during CGM: {share(s['cgm_dka_first_during_cgm'], dka_cgm)}")
+    print(f"  after CGM ends: {share(s['cgm_dka_first_after_cgm'], dka_cgm)}")
+    print(f"  no time on any DKA row: {share(s['cgm_dka_untimed_only'], dka_cgm)}")
+    print(f"  DKA rows from diagnosis table {s['cgm_dka_rows_from_dx']}, "
+          f"from encounters {s['cgm_dka_rows_from_encounters']}")
+    print("Usable for window prediction (glucose coverage before the DKA):")
+    print(f"  patients with any DKA during CGM: {s['cgm_patients_with_dka_during_cgm']} "
+          f"({s['dka_times_during_cgm']} DKA times)")
+    print(f"  patients whose first DKA is usable: {s['patients_first_dka_usable']}")
+    print(f"  patients with any usable DKA: {s['patients_any_dka_usable']} "
+          f"({s['dka_times_usable']} DKA times)")
+    print(f"  positive windows, first DKA only (glucose-windows task): "
+          f"{s['positive_windows_first_dka']}")
+    print(f"  positive windows, any DKA (upper bound): {s['positive_windows_any_dka']}")
+
+
 def main() -> None:
     args = parse_args()
     diag = RunDiagnostics(args.log_dir)
@@ -172,7 +225,13 @@ def main() -> None:
         import pyhealth.models as models
         from pyhealth.datasets import OSFDKADataset, PatientSplit, get_dataloader
         from pyhealth.models import MLP
-        from pyhealth.tasks import DKAGlucoseWindowsOSF, DKAPredictionOSF, DKASanityCheckOSF
+        from pyhealth.tasks import (
+            DKACohortOSF,
+            DKAGlucoseWindowsOSF,
+            DKAPredictionOSF,
+            DKASanityCheckOSF,
+        )
+        from pyhealth.tasks.dka_osf import summarize_cohort
         from pyhealth.trainer import Trainer
 
         device = pick_device(args.device, torch)
@@ -185,6 +244,12 @@ def main() -> None:
                 model=getattr(models, args.model),
             )
             print(f"  task: {task.task_name}, view: {task.view}")
+        elif args.task == "cohort":
+            task = DKACohortOSF(
+                window=timedelta(days=args.window_days),
+                horizon=timedelta(days=args.horizon_days),
+            )
+            print(f"  task: {task.task_name}")
         else:
             task = DKAPredictionOSF(glucose=args.glucose)
             print(f"  task: {task.task_name}")
@@ -219,6 +284,9 @@ def main() -> None:
     with diag.stage("task"):
         if args.task == "sanity":
             print_labels("All patients", dataset.set_task(DKASanityCheckOSF()))
+            return
+        if args.task == "cohort":
+            print_cohort(summarize_cohort(dataset.set_task(task)))
             return
         # Processors are fitted on the training patients only. Splitting by
         # patient keeps one patient's overlapping windows in a single split.

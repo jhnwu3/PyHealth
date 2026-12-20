@@ -341,6 +341,80 @@ class TestGlucoseWindows:
         assert not DKAGlucoseWindowsOSF(require_follow_up=False)(self._patient("G4", []))
 
 
+class TestDKACohort:
+    """Patient-level cohort counts, on invented patients."""
+
+    def _patient(self, pid, readings, dkas=(), encounter_dka=None, untimed=False):
+        dx = [_Event(datetime(2023, 6, 1), current_icd10_list="E11.9")]
+        dx += [_Event(t, current_icd10_list="E10.10") for t in dkas]
+        if untimed:
+            dx.append(_Event(None, current_icd10_list="E10.11"))
+        enc = [_Event(encounter_dka, dxcd="E10.10")] if encounter_dka else []
+        cgm = [_Event(t, cgm_glucose_value_mg_dl=str(v)) for t, v in readings]
+        return _Patient(pid, {"ritm0187468_json3a_dx_hx_revised": dx,
+                              "ritm0187468_json7_basepop_with_race_eth": enc,
+                              "glooko_cgm": cgm})
+
+    def test_matches_window_task_and_counts_later_dkas(self):
+        from datetime import timedelta
+
+        from pyhealth.tasks import DKACohortOSF, DKAGlucoseWindowsOSF
+
+        kw = dict(window=timedelta(days=7), horizon=timedelta(days=7))
+        patient = self._patient(
+            "C1", _hourly(datetime(2024, 1, 1), 80),
+            dkas=[datetime(2024, 2, 5, 10)], encounter_dka=datetime(2024, 3, 10, 9))
+        sample = DKACohortOSF(**kw)(patient)[0]
+        windows = DKAGlucoseWindowsOSF(**kw)(patient)
+        assert sample["positive_windows_first"] == sum(s["label"] for s in windows) == 7
+        assert sample["positive_windows_any"] == 14  # the March DKA adds 7 more
+        assert sample["first_dka"] == "during_cgm" and sample["first_dka_usable"]
+        assert (sample["dka_during_cgm"], sample["dka_usable"]) == (2, 2)
+        assert (sample["dka_dx"], sample["dka_encounter"]) == (1, 1)
+        assert sample["cgm_days"] == 80 and sample["label"] == 1
+
+    def test_dka_before_cgm_and_no_cgm(self):
+        from datetime import timedelta
+
+        from pyhealth.tasks import DKACohortOSF
+
+        task = DKACohortOSF(window=timedelta(days=7), horizon=timedelta(days=7))
+        early = task(self._patient("C2", _hourly(datetime(2024, 1, 1), 20),
+                                   dkas=[datetime(2023, 12, 1)], untimed=True))[0]
+        assert early["first_dka"] == "before_cgm" and not early["first_dka_usable"]
+        assert early["days_first_dka_to_cgm"] == 31.0 and early["dka_untimed"] == 1
+        assert early["positive_windows_first"] == 0
+        # Too early: fewer than `window` days of CGM before the DKA.
+        short = task(self._patient("C3", _hourly(datetime(2024, 1, 1), 20),
+                                   dkas=[datetime(2024, 1, 5)]))[0]
+        assert short["first_dka"] == "during_cgm" and short["positive_windows_first"] == 0
+        none = task(self._patient("C4", [], dkas=[datetime(2024, 1, 5)]))[0]
+        assert none["first_dka"] == "no_cgm" and none["cgm_readings"] == 0
+        assert DKACohortOSF(cgm_only=True)(self._patient("C4", [])) == []
+
+    def test_summary(self):
+        from datetime import timedelta
+
+        from pyhealth.tasks import DKACohortOSF
+        from pyhealth.tasks.dka_osf import summarize_cohort
+
+        task = DKACohortOSF(window=timedelta(days=7), horizon=timedelta(days=7))
+        patients = [
+            self._patient("C1", _hourly(datetime(2024, 1, 1), 40), dkas=[datetime(2024, 2, 5)]),
+            self._patient("C2", _hourly(datetime(2024, 1, 1), 20), dkas=[datetime(2023, 12, 1)]),
+            self._patient("C3", _hourly(datetime(2024, 1, 1), 20)),
+            self._patient("C4", [], dkas=[datetime(2024, 1, 5)]),
+            self._patient("C5", []),
+        ]
+        stats = summarize_cohort(s for p in patients for s in task(p))
+        assert stats["patients"] == 5 and stats["patients_with_cgm"] == 3
+        assert stats["dka_patients_with_cgm"] == 2 and stats["dka_patients_without_cgm"] == 1
+        assert stats["cgm_dka_first_before_cgm"] == 1 and stats["cgm_dka_first_during_cgm"] == 1
+        assert stats["median_days_first_dka_before_cgm"] == 31.0
+        assert stats["patients_first_dka_usable"] == 1
+        assert stats["positive_windows_first_dka"] == 7
+
+
 @pytest.fixture(scope="module")
 def glucose_root(tmp_path_factory) -> Path:
     """Invented OSF tables plus prepared glucose tables, 40 days of hourly CGM."""
@@ -517,3 +591,20 @@ class TestGlucoseWindowViews:
             _, samples = self._samples(dataset, view=view)
             labels[view] = sorted((s["record_id"], int(s["label"].item())) for s in samples)
         assert labels["dense"] == labels["jagged"] == labels["tabular"]
+
+
+class TestDKACohortWithDataset:
+    def test_set_task_and_summary(self, glucose_root, tmp_path):
+        from datetime import timedelta
+
+        from pyhealth.tasks import DKACohortOSF
+        from pyhealth.tasks.dka_osf import summarize_cohort
+
+        task = DKACohortOSF(window=timedelta(days=7), horizon=timedelta(days=7))
+        dataset = OSFDKADataset(root=str(glucose_root), tables=task.tables(), cache_dir=tmp_path)
+        stats = summarize_cohort(dataset.set_task(task))
+        assert stats["patients"] == stats["patients_with_cgm"] == 4
+        assert stats["cgm_dexcom_only"] == stats["cgm_glooko_only"] == 2
+        assert stats["dka_patients_with_cgm"] == stats["cgm_dka_first_during_cgm"] == 2
+        # Same count as DKAGlucoseWindowsOSF's positives on this data.
+        assert stats["positive_windows_first_dka"] == 2 * 7

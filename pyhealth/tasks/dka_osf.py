@@ -166,21 +166,38 @@ def cgm_readings(patient: Any) -> List[Tuple[datetime, float]]:
     return sorted(readings)
 
 
-def dka_times(patient: Any) -> List[datetime]:
-    """Times of the patient's DKA-coded rows, sorted.
+def dka_rows(patient: Any) -> Tuple[List[Tuple[datetime, str]], int]:
+    """The patient's DKA-coded rows, as ``(time, source)`` and an untimed count.
 
-    A diagnosis-table row counts at its ``first_dx_date``; a base-population
-    row (an encounter) at its ``contact_date``. Rows without a time are
-    skipped.
+    A diagnosis-table row (source ``"dx"``) counts at its ``first_dx_date``;
+    a base-population row (an encounter, source ``"encounter"``) at its
+    ``contact_date``.
+
+    Returns:
+        The distinct ``(time, source)`` pairs, sorted, and the number of DKA
+        rows with no usable time.
     """
-    times = set()
-    for table, attr in ((DX_TABLE, "current_icd10_list"), (BASEPOP_TABLE, "dxcd")):
+    timed, untimed = set(), 0
+    for table, attr, source in (
+        (DX_TABLE, "current_icd10_list", "dx"),
+        (BASEPOP_TABLE, "dxcd", "encounter"),
+    ):
         for event in patient.get_events(event_type=table):
             if any(map(is_dka_code, split_codes(getattr(event, attr, None)))):
                 time = event_time(event)
-                if time is not None:
-                    times.add(time)
-    return sorted(times)
+                if time is None:
+                    untimed += 1
+                else:
+                    timed.add((time, source))
+    return sorted(timed), untimed
+
+
+def dka_times(patient: Any) -> List[datetime]:
+    """Times of the patient's DKA-coded rows, sorted and distinct.
+
+    See :func:`dka_rows`; rows without a time are skipped.
+    """
+    return sorted({time for time, _ in dka_rows(patient)[0]})
 
 
 def daily_cgm(patient: Any) -> Optional[Tuple[List[datetime], np.ndarray]]:
@@ -626,3 +643,234 @@ class DKAGlucoseWindowsOSF(BaseTask):
                     })
             t += self.stride
         return samples
+
+
+class DKACohortOSF(BaseTask):
+    """One sample per patient describing their CGM data and DKA timing.
+
+    For cohort statistics, not for training: it explains how many patients
+    and DKA episodes :class:`DKAGlucoseWindowsOSF` can use, and where the
+    rest are lost. :func:`summarize_cohort` turns the samples into counts.
+
+    Each sample holds ``label`` (any DKA code, as in :class:`DKASanityCheckOSF`)
+    and these plain fields, all counts or durations, no dates:
+
+    - ``dexcom_rows``: Dexcom rows of any kind; ``dexcom_readings`` and
+      ``glooko_readings``: CGM readings per source; ``cgm_readings``: both
+      combined, one per minute; ``cgm_days``: days with a reading;
+      ``cgm_span_days``: first to last reading.
+    - ``ehr_rows``: diagnosis and encounter rows.
+    - ``dka_dx``, ``dka_encounter``: timed DKA rows per source;
+      ``dka_untimed``: DKA rows with no time.
+    - ``dka_before_cgm``, ``dka_during_cgm``, ``dka_after_cgm``: distinct DKA
+      times relative to the span of CGM readings.
+    - ``first_dka``: where the first DKA falls: ``"none"``, ``"untimed"``,
+      ``"no_cgm"``, ``"before_cgm"``, ``"during_cgm"`` or ``"after_cgm"``.
+    - ``days_first_dka_to_cgm``: CGM start minus first DKA, in days.
+    - ``dka_usable``: DKA times with at least one prediction time in the
+      ``horizon`` before them whose ``window`` has ``min_coverage``;
+      ``first_dka_usable``: whether the first DKA is one.
+    - ``positive_windows_first``: the positive windows
+      :class:`DKAGlucoseWindowsOSF` makes with the same settings (first DKA
+      only); ``positive_windows_any``: prediction times with any DKA in
+      their horizon, an upper bound if later DKAs were used too.
+
+    Args:
+        window: Length of the glucose input. Defaults to 14 days.
+        horizon: How far ahead to look for DKA. Defaults to 30 days.
+        resolution: Step of the glucose series. Defaults to 1 hour.
+        min_coverage: Least fraction of steps with a reading. Defaults to 0.5.
+        cgm_only: Keep only patients with CGM readings. Defaults to False,
+            so DKA rates with and without CGM can be compared.
+
+    Examples:
+        >>> from pyhealth.tasks import DKACohortOSF
+        >>> from pyhealth.tasks.dka_osf import summarize_cohort
+        >>> task = DKACohortOSF()
+        >>> samples = dataset.set_task(task)
+        >>> summarize_cohort(samples)
+    """
+
+    task_name: str = "DKACohortOSF"
+
+    def __init__(
+        self,
+        window: timedelta = timedelta(days=14),
+        horizon: timedelta = timedelta(days=30),
+        resolution: timedelta = timedelta(hours=1),
+        min_coverage: float = 0.5,
+        cgm_only: bool = False,
+    ) -> None:
+        self.window = window
+        self.horizon = horizon
+        self.resolution = resolution
+        self.min_coverage = min_coverage
+        self.cgm_only = cgm_only
+        self.input_schema: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        self.output_schema: Dict[str, str] = {"label": "binary"}
+
+    def tables(self) -> List[str]:
+        """The same tables as :class:`DKAGlucoseWindowsOSF`, so caches are shared."""
+        return [DX_TABLE, BASEPOP_TABLE, DEXCOM_TABLE, GLOOKO_CGM_TABLE]
+
+    def _usable_times(
+        self, starts: np.ndarray, earliest: datetime, dka: datetime
+    ) -> List[datetime]:
+        """Prediction times (midnights from ``earliest``) in ``[dka - horizon, dka)``
+        whose window has coverage, as :class:`DKAGlucoseWindowsOSF` places them."""
+        need = self.min_coverage * (self.window // self.resolution)
+        first = max(dka - self.horizon, earliest)
+        t = datetime(first.year, first.month, first.day)
+        if t < first:
+            t += timedelta(days=1)
+        times = []
+        while t < dka:
+            lo = np.searchsorted(starts, t - self.window)
+            hi = np.searchsorted(starts, t)
+            if hi - lo >= need:
+                times.append(t)
+            t += timedelta(days=1)
+        return times
+
+    def __call__(self, patient: Any) -> List[Dict[str, Any]]:
+        """Builds the patient's cohort sample.
+
+        Args:
+            patient: A :class:`~pyhealth.data.Patient`.
+
+        Returns:
+            A list with one sample, or none with ``cgm_only`` and no CGM.
+        """
+        dexcom = patient.get_events(event_type=DEXCOM_TABLE)
+        dexcom_readings = sum(
+            1 for e in dexcom
+            if str(getattr(e, "event_kind", "") or "").strip().upper() == "EGV"
+            and cgm_value(getattr(e, "glucose_mg_dl", None)) is not None
+        )
+        glooko_readings = sum(
+            1 for e in patient.get_events(event_type=GLOOKO_CGM_TABLE)
+            if cgm_value(getattr(e, "cgm_glucose_value_mg_dl", None)) is not None
+        )
+        readings = cgm_readings(patient)
+        if self.cgm_only and not readings:
+            return []
+        rows, untimed = dka_rows(patient)
+        times = sorted({time for time, _ in rows})
+        sample: Dict[str, Any] = {
+            "patient_id": patient.patient_id,
+            "record_id": patient.patient_id,
+            "label": dka_label(patient),
+            "dexcom_rows": len(dexcom),
+            "dexcom_readings": dexcom_readings,
+            "glooko_readings": glooko_readings,
+            "cgm_readings": len(readings),
+            "cgm_days": len({(t.year, t.month, t.day) for t, _ in readings}),
+            "cgm_span_days": 0.0,
+            "ehr_rows": sum(
+                len(patient.get_events(event_type=table)) for table in (DX_TABLE, BASEPOP_TABLE)
+            ),
+            "dka_dx": sum(1 for _, source in rows if source == "dx"),
+            "dka_encounter": sum(1 for _, source in rows if source == "encounter"),
+            "dka_untimed": untimed,
+            "dka_before_cgm": 0,
+            "dka_during_cgm": 0,
+            "dka_after_cgm": 0,
+            "first_dka": "none" if not times and not untimed else "untimed",
+            "days_first_dka_to_cgm": None,
+            "dka_usable": 0,
+            "first_dka_usable": False,
+            "positive_windows_first": 0,
+            "positive_windows_any": 0,
+        }
+        if not readings:
+            if times:
+                sample["first_dka"] = "no_cgm"
+            return [sample]
+
+        start, end = readings[0][0], readings[-1][0]
+        day = timedelta(days=1)
+        sample["cgm_span_days"] = (end - start) / day
+        sample["dka_before_cgm"] = sum(1 for t in times if t < start)
+        sample["dka_during_cgm"] = sum(1 for t in times if start <= t <= end)
+        sample["dka_after_cgm"] = sum(1 for t in times if t > end)
+        if times:
+            first = times[0]
+            sample["first_dka"] = (
+                "before_cgm" if first < start else "during_cgm" if first <= end else "after_cgm"
+            )
+            sample["days_first_dka_to_cgm"] = (start - first) / day
+            # Hourly step starts, as DKAGlucoseWindowsOSF bins them.
+            origin = start.replace(hour=0, minute=0)
+            steps = sorted({(t - origin) // self.resolution for t, _ in readings})
+            starts = np.array([origin + k * self.resolution for k in steps], dtype=object)
+            earliest = origin + self.window
+            usable = [self._usable_times(starts, earliest, t) for t in times]
+            sample["dka_usable"] = sum(1 for u in usable if u)
+            sample["first_dka_usable"] = bool(usable[0])
+            sample["positive_windows_first"] = len(usable[0])
+            sample["positive_windows_any"] = len({t for u in usable for t in u})
+        return [sample]
+
+
+def _median(values: List[float]) -> Optional[float]:
+    return float(np.median(values)) if values else None
+
+
+def summarize_cohort(samples: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
+    """Counts across :class:`DKACohortOSF` samples, for reports.
+
+    Every value is a count, a median or ``None``: nothing identifies a
+    patient. Keys go from the whole cohort, to CGM patients, to their DKA
+    episodes, to the windows a model can learn from.
+
+    Args:
+        samples: :class:`DKACohortOSF` samples, raw or from ``set_task``.
+
+    Returns:
+        An ordered mapping of statistic name to value.
+    """
+    rows = list(samples)
+
+    def label(s: Dict[str, Any]) -> int:
+        value = s["label"]
+        return int(value.item() if hasattr(value, "item") else value)
+
+    cgm = [s for s in rows if s["cgm_readings"]]
+    no_cgm = [s for s in rows if not s["cgm_readings"]]
+    cgm_dka = [s for s in cgm if label(s)]
+    timing = {key: 0 for key in ("before_cgm", "during_cgm", "after_cgm", "untimed")}
+    for s in cgm_dka:
+        if s["first_dka"] in timing:
+            timing[s["first_dka"]] += 1
+    before = [s["days_first_dka_to_cgm"] for s in cgm_dka if s["first_dka"] == "before_cgm"]
+    return {
+        "patients": len(rows),
+        "patients_with_cgm": len(cgm),
+        "cgm_dexcom_only": sum(1 for s in cgm if s["dexcom_readings"] and not s["glooko_readings"]),
+        "cgm_glooko_only": sum(1 for s in cgm if s["glooko_readings"] and not s["dexcom_readings"]),
+        "cgm_both_sources": sum(1 for s in cgm if s["dexcom_readings"] and s["glooko_readings"]),
+        "dexcom_rows_but_no_readings": sum(
+            1 for s in rows if s["dexcom_rows"] and not s["dexcom_readings"]
+        ),
+        "cgm_patients_without_ehr_rows": sum(1 for s in cgm if not s["ehr_rows"]),
+        "median_cgm_days": _median([s["cgm_days"] for s in cgm]),
+        "median_cgm_span_days": _median([s["cgm_span_days"] for s in cgm]),
+        "dka_patients": sum(map(label, rows)),
+        "dka_patients_with_cgm": len(cgm_dka),
+        "dka_patients_without_cgm": sum(map(label, no_cgm)),
+        "patients_without_cgm": len(no_cgm),
+        "cgm_dka_first_before_cgm": timing["before_cgm"],
+        "cgm_dka_first_during_cgm": timing["during_cgm"],
+        "cgm_dka_first_after_cgm": timing["after_cgm"],
+        "cgm_dka_untimed_only": timing["untimed"],
+        "median_days_first_dka_before_cgm": _median(before),
+        "cgm_dka_rows_from_dx": sum(s["dka_dx"] for s in cgm_dka),
+        "cgm_dka_rows_from_encounters": sum(s["dka_encounter"] for s in cgm_dka),
+        "cgm_patients_with_dka_during_cgm": sum(1 for s in cgm if s["dka_during_cgm"]),
+        "dka_times_during_cgm": sum(s["dka_during_cgm"] for s in cgm),
+        "patients_first_dka_usable": sum(1 for s in cgm if s["first_dka_usable"]),
+        "patients_any_dka_usable": sum(1 for s in cgm if s["dka_usable"]),
+        "dka_times_usable": sum(s["dka_usable"] for s in cgm),
+        "positive_windows_first_dka": sum(s["positive_windows_first"] for s in cgm),
+        "positive_windows_any_dka": sum(s["positive_windows_any"] for s in cgm),
+    }
