@@ -461,6 +461,58 @@ def check_splits(train, val, test) -> None:
             print(f"  {column:<16}{a:>7.0f}%{b:>7.0f}%{a - b:>+6.0f}{flag}")
 
 
+def print_random_baseline(train, val, test, rounds: int = 1000, seed: int = 0) -> None:
+    """What coin flips score on the test split, and the loss of a 50/50 guess.
+
+    Printed in the same form as a model's test results (as models ``Random``
+    and ``RandomPerPatient``), so ``osf_dka_results.py`` collects it; the
+    ranges are the middle 95% of ``rounds`` draws, not a bootstrap.
+    """
+    import torch
+    from pyhealth.metrics.binary import binary_metrics_fn
+
+    label_processor = train.output_processors["label"]
+    losses = []
+    for part in (train, val, test):
+        y = torch.tensor([[float(s["label"].item())] for s in part])
+        losses.append(float(label_processor.loss(torch.zeros_like(y), y)) if len(y) else float("nan"))
+    print("Loss of always predicting 50%, with the training loss weighting: "
+          f"train {losses[0]:.4f}, validation {losses[1]:.4f}, test {losses[2]:.4f}")
+
+    y = np.array([int(s["label"].item()) for s in test])
+    ids, where = np.unique([s["patient_id"] for s in test], return_inverse=True)
+    patient_y = np.zeros(len(ids), dtype=int)
+    patient_y[where] = y
+    if len(set(y)) < 2 or len(set(patient_y)) < 2:
+        return
+    counts = np.bincount(where)
+    rng = np.random.default_rng(seed)
+
+    def scores(segment):
+        patient = np.bincount(where, weights=segment) / counts
+        out = [binary_metrics_fn(t, p, metrics=["roc_auc", "pr_auc"])
+               for t, p in ((y, segment), (patient_y, patient))]
+        return [out[0]["roc_auc"], out[0]["pr_auc"], out[1]["roc_auc"], out[1]["pr_auc"]]
+
+    for name, title, draw in (
+        ("Random", "a coin flip per segment", lambda: rng.random(len(y))),
+        ("RandomPerPatient", "one coin flip per patient, for all their segments",
+         lambda: rng.random(len(ids))[where]),
+    ):
+        runs = np.array([scores(draw()) for _ in range(rounds)])
+        mean, low, high = runs.mean(0), *np.percentile(runs, [2.5, 97.5], axis=0)
+        print("-" * 70)
+        print(f"Model {name}")
+        print(f"  {title}; mean of {rounds} draws, (95% interval) = middle 95% of draws")
+        print(f"Test results ({name}):")
+        for i, metric in enumerate(("roc_auc", "pr_auc")):
+            print(f"  {metric}: {mean[i]:.4f} (95% interval {low[i]:.2f} to {high[i]:.2f})")
+        print(f"Test results per patient ({len(ids)} patients, {patient_y.sum()} with DKA):")
+        for i, metric in enumerate(("roc_auc", "pr_auc"), start=2):
+            print(f"  {metric}: {mean[i]:.4f} (95% interval {low[i]:.2f} to {high[i]:.2f})")
+    print("-" * 70)
+
+
 def bootstrap_interval(truth, scores, metric, rounds: int = 1000):
     """95% interval of a metric over resampled test patients; no retraining."""
     from pyhealth.metrics.binary import binary_metrics_fn
@@ -644,6 +696,7 @@ def main() -> None:
                 print_splits(*splits[view])
                 if args.task in SEGMENT_TASKS:
                     check_splits(*splits[view])
+                    print_random_baseline(*splits[view])
             else:
                 first = next(iter(splits.values()))
                 same = all(len(a) == len(b) for a, b in zip(first, splits[view]))

@@ -10,6 +10,10 @@ next to this repository, so results aren't committed by accident):
 
 - ``results.csv``: one row per run, model and set of inputs, with test metrics
   per segment and per patient.
+Also reads the ``log.txt`` the PyHealth Trainer keeps for each model (in
+``--output-dir``, ``<log-dir>/runs`` or ``./output``); those hold training
+curves only, under the folder's name as the run.
+
 - ``history.csv``: training loss and validation metrics after each epoch.
 - ``plots/<run>.png``: those curves, one line per model (needs matplotlib).
 
@@ -18,14 +22,16 @@ collected before is replaced, and other runs are kept.
 
 Example:
     python examples/osf_dka_results.py <log-dir>/*.log
+    python examples/osf_dka_results.py output/*/log.txt
 """
 
 import argparse
 import csv
 import re
 from pathlib import Path
+from typing import Optional
 
-MODELS = ("XGBoost", "LogisticRegression", "RNN", "Transformer", "StageNet",
+MODELS = ("Random", "RandomPerPatient", "MLP", "XGBoost", "LogisticRegression", "RNN", "Transformer", "StageNet",
           "StageAttentionNet", "RNN_V2", "MultimodalStageAttentionNet")
 METRICS = ("roc_auc", "pr_auc", "accuracy", "f1", "loss")
 HIDDEN = ("glucose only", "without glucose", "without treatment", "without labs",
@@ -59,14 +65,25 @@ def small(count: int, total: int) -> str:
     return "all but <11" if 0 < total - count < 11 else str(count)
 
 
-def parse_log(text: str) -> tuple[list, list]:
-    """Result rows and per-epoch rows of every run in one log."""
+def parse_log(text: str, trainer_run: Optional[str] = None) -> tuple[list, list]:
+    """Result rows and per-epoch rows of every run in one log.
+
+    ``trainer_run`` names the run of a Trainer ``log.txt``, which has no
+    setup lines; its model is read from the model's printout.
+    """
     results, history = [], []
     run, row, base, epoch, target = {}, None, None, None, None
+    if trainer_run:
+        run = {"run": trainer_run}
     # Progress bars redraw with carriage returns; treat each redraw as a line.
     for line in re.split(r"[\r\n]+", text):
-        line = line.strip()
-        if m := re.fullmatch(r"\[(\d\d:\d\d:\d\d)\] Stage setup: start", line):
+        # The Trainer's own log stamps each line.
+        line = re.sub(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d ", "", line.strip())
+        if (trainer_run and base is None and (m := re.fullmatch(r"(\w+)\(", line))
+                and m[1] in MODELS):
+            row = base = {**run, "model": m[1], "inputs": "all", "status": "trainer log"}
+            results.append(row)
+        elif m := re.fullmatch(r"\[(\d\d:\d\d:\d\d)\] Stage setup: start", line):
             run = {"start": m[1].replace(":", "")}
             row = base = epoch = target = None
         elif m := re.fullmatch(r"code commit ([0-9a-f]{7,40})", line):
@@ -185,7 +202,8 @@ def main() -> None:
 
     runs, history = {}, {}
     for log in args.logs:
-        rows, epochs = parse_log(log.read_text(errors="replace"))
+        trainer_run = log.parent.name if log.name == "log.txt" else None
+        rows, epochs = parse_log(log.read_text(errors="replace"), trainer_run)
         for run in {r["run"] for r in rows}:
             mine = [r for r in rows if r["run"] == run]
             steps = [h for h in epochs if h["run"] == run]

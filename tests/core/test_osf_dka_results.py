@@ -84,3 +84,18 @@ class TestOSFDKAResults(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTrainerLog(unittest.TestCase):
+    def test_reads_trainer_log(self):
+        log = ("2026-12-20 16:27:53 RNN(\n  (rnn): GRU(SECRET)\n)\n"
+               "2026-12-20 16:27:53 Epochs: 3\n"
+               "2026-12-20 16:27:54 --- Train epoch-0, step-5 ---\n"
+               "2026-12-20 16:27:54 loss: 0.9000\n"
+               "2026-12-20 16:27:55 --- Eval epoch-0, step-5 ---\n"
+               "2026-12-20 16:27:55 roc_auc: 0.5500\n")
+        rows, history = collector.parse_log(log, trainer_run="20261220-162753")
+        self.assertEqual((rows[0]["run"], rows[0]["model"], rows[0]["epochs"]),
+                         ("20261220-162753", "RNN", "3"))
+        self.assertEqual((history[0]["train_loss"], history[0]["val_roc_auc"]), ("0.9000", "0.5500"))
+        self.assertNotIn("SECRET", repr(rows))
