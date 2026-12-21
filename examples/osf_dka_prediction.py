@@ -83,6 +83,11 @@ Examples:
         python examples/osf_dka_prediction.py ... --task glucose-classification \\
             --train --model all --epochs 20
 
+    Check in minutes that a model can learn from these inputs, then stop (add
+    ``--train`` to go on to training)::
+
+        python examples/osf_dka_prediction.py ... --task multimodal --quick-check
+
     Compile the metrics of several runs, without copying anything else from
     their logs::
 
@@ -196,6 +201,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--xgb-trees", type=int, default=1000,
                         help="XGBoost: most trees (early stopping on validation PR-AUC).")
     parser.add_argument("--train", action="store_true", help="Train and evaluate (an MLP, or --model for the glucose tasks).")
+    parser.add_argument("--quick-check", action="store_true",
+                        help="glucose-classification and multimodal: before training (or alone, "
+                             "without --train), check in minutes that the inputs look right and "
+                             "each neural model can learn from them.")
     parser.add_argument(
         "--count-only",
         action="store_true",
@@ -641,6 +650,15 @@ def main() -> None:
                 print(f"  view {view}: {' / '.join(str(len(x)) for x in splits[view])} "
                       f"train / validation / test samples"
                       f"{'' if same else ' - WARNING: differs from the first view'}")
+    if args.quick_check and args.task in SEGMENT_TASKS and not args.count_only:
+        from osf_dka_quick_check import quick_check
+
+        for name in model_names:
+            if view_of[name] == "dense":
+                train, val, _ = splits["dense"]
+                with diag.stage("quick check"):
+                    quick_check(name, lambda: build_model(name, train, args, models),
+                                train, val, device, seed=args.seed)
     if not args.train or args.count_only:
         print("Done (no training).")
         return
@@ -672,6 +690,15 @@ def main() -> None:
         print_comparison(rows, test, path)
 
 
+def build_model(name, train, args, models):
+    """A new neural model for the training split."""
+    if name == "MultimodalStageAttentionNet":
+        return models.MultimodalStageAttentionNet(train, modality_dropout=args.modality_dropout)
+    if name == "RNN_V2":
+        return models.RNN_V2(dataset=train, embedding_dim={"glucose": [{"values": 128}]})
+    return model_class(name, models)(dataset=train)
+
+
 def train_and_test(name, split, args, device, output_dir, diag, glucose_task) -> dict:
     """Builds, trains and tests one model; returns its test metrics."""
     import torch
@@ -700,13 +727,8 @@ def train_and_test(name, split, args, device, output_dir, diag, glucose_task) ->
                 scale_pos_weight=None if args.no_pos_weight else "balanced",
                 random_state=args.seed,
             )
-        elif name == "MultimodalStageAttentionNet":
-            model = models.MultimodalStageAttentionNet(
-                train, modality_dropout=args.modality_dropout)
-        elif name == "RNN_V2":
-            model = models.RNN_V2(dataset=train, embedding_dim={"glucose": [{"values": 128}]})
         else:
-            model = model_class(name, models)(dataset=train)
+            model = build_model(name, train, args, models)
         if trees:
             print(f"  model: XGBoostModel, up to {args.xgb_trees} trees, "
                   f"positive weighting: {'off' if args.no_pos_weight else 'balanced'}")
