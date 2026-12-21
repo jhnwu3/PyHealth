@@ -269,9 +269,15 @@ def print_labels(name: str, dataset) -> None:
 
 
 def print_cohort(stats: dict) -> None:
-    """Prints :func:`summarize_cohort` counts, with shares where they help."""
+    """Prints :func:`summarize_cohort` counts (under 11 hidden), with shares."""
+    def c(n):
+        # Counts under 11 stay hidden so the printout can be shared.
+        return "<11" if 0 < n < 11 else str(n)
+
     def share(n, d):
-        return f"{n} / {d} ({100 * n / d:.1f}%)" if d else f"{n} / 0"
+        if 0 < n < 11:
+            return f"<11 / {c(d)}"
+        return f"{n} / {c(d)} ({100 * n / d:.1f}%)" if d else f"{c(n)} / 0"
 
     def days(value):
         return "n/a" if value is None else f"{value:.0f} days"
@@ -279,12 +285,12 @@ def print_cohort(stats: dict) -> None:
     s = stats
     cgm, dka_cgm = s["patients_with_cgm"], s["dka_patients_with_cgm"]
     print("Cohort:")
-    print(f"  patients: {s['patients']}")
+    print(f"  patients: {c(s['patients'])}")
     print(f"  with CGM readings: {share(cgm, s['patients'])}")
-    print(f"    Dexcom only {s['cgm_dexcom_only']}, Glooko only {s['cgm_glooko_only']}, "
-          f"both {s['cgm_both_sources']}")
-    print(f"    Dexcom rows but no CGM readings: {s['dexcom_rows_but_no_readings']}")
-    print(f"    CGM but no diagnosis/encounter rows: {s['cgm_patients_without_ehr_rows']}")
+    print(f"    Dexcom only {c(s['cgm_dexcom_only'])}, Glooko only {c(s['cgm_glooko_only'])}, "
+          f"both {c(s['cgm_both_sources'])}")
+    print(f"    Dexcom rows but no CGM readings: {c(s['dexcom_rows_but_no_readings'])}")
+    print(f"    CGM but no diagnosis/encounter rows: {c(s['cgm_patients_without_ehr_rows'])}")
     print(f"    CGM per patient: median {days(s['median_cgm_days'])} with readings, "
           f"{days(s['median_cgm_span_days'])} first to last")
     print("DKA (any code):")
@@ -297,17 +303,17 @@ def print_cohort(stats: dict) -> None:
     print(f"  during CGM: {share(s['cgm_dka_first_during_cgm'], dka_cgm)}")
     print(f"  after CGM ends: {share(s['cgm_dka_first_after_cgm'], dka_cgm)}")
     print(f"  no time on any DKA row: {share(s['cgm_dka_untimed_only'], dka_cgm)}")
-    print(f"  DKA rows from diagnosis table {s['cgm_dka_rows_from_dx']}, "
-          f"from encounters {s['cgm_dka_rows_from_encounters']}")
+    print(f"  DKA rows from diagnosis table {c(s['cgm_dka_rows_from_dx'])}, "
+          f"from encounters {c(s['cgm_dka_rows_from_encounters'])}")
     print("Usable for window prediction (glucose coverage before the DKA):")
-    print(f"  patients with any DKA during CGM: {s['cgm_patients_with_dka_during_cgm']} "
-          f"({s['dka_times_during_cgm']} DKA times)")
-    print(f"  patients whose first DKA is usable: {s['patients_first_dka_usable']}")
-    print(f"  patients with any usable DKA: {s['patients_any_dka_usable']} "
-          f"({s['dka_times_usable']} DKA times)")
+    print(f"  patients with any DKA during CGM: {c(s['cgm_patients_with_dka_during_cgm'])} "
+          f"({c(s['dka_times_during_cgm'])} DKA times)")
+    print(f"  patients whose first DKA is usable: {c(s['patients_first_dka_usable'])}")
+    print(f"  patients with any usable DKA: {c(s['patients_any_dka_usable'])} "
+          f"({c(s['dka_times_usable'])} DKA times)")
     print(f"  positive windows, first DKA only (glucose-windows task): "
-          f"{s['positive_windows_first_dka']}")
-    print(f"  positive windows, any DKA (upper bound): {s['positive_windows_any_dka']}")
+          f"{c(s['positive_windows_first_dka'])}")
+    print(f"  positive windows, any DKA (upper bound): {c(s['positive_windows_any_dka'])}")
 
 
 def print_feature_audit(stats: dict) -> None:
