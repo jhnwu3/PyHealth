@@ -610,7 +610,7 @@ class TestDKACohortWithDataset:
         assert stats["positive_windows_first_dka"] == 2 * 7
 
 
-def _real_patient(pid, dexcom=(), glooko=(), dx=()):
+def _real_patient(pid, dexcom=(), glooko=(), dx=(), **tables):
     """A pyhealth Patient from (time, attrs) rows per table."""
     import polars as pl
 
@@ -618,7 +618,7 @@ def _real_patient(pid, dexcom=(), glooko=(), dx=()):
 
     rows = []
     for table, items in (("dexcom_events", dexcom), ("glooko_cgm", glooko),
-                         ("ritm0187468_json3a_dx_hx_revised", dx)):
+                         ("ritm0187468_json3a_dx_hx_revised", dx), *tables.items()):
         for time, attrs in items:
             rows.append({"timestamp": time, "event_type": table,
                          **{f"{table}/{k}": v for k, v in attrs.items()}})
@@ -709,3 +709,83 @@ class TestGlucoseClassificationWithDataset:
         out = model(**next(iter(get_dataloader(train, batch_size=10, shuffle=False))))
         out["loss"].backward()
         assert torch.isfinite(out["loss"])
+
+
+A1C, SOCIAL, BASE = ("ritm0187468_json6_labs_a1c", "ritm0187468_json4a_social_hx_revised",
+                     "ritm0187468_json7_basepop_with_race_eth")
+
+
+class TestFeatureAudit:
+    """Coverage of EHR and insulin features per CGM segment, on invented patients."""
+
+    def _audit(self, patient, **kw):
+        from datetime import timedelta
+
+        from pyhealth.tasks import DKAFeatureAuditOSF
+
+        week = timedelta(days=7)
+        return DKAFeatureAuditOSF(**{"window": week, "exclude": week, **kw})(patient)
+
+    def _glooko(self, days=28):
+        return [(t, {"cgm_glucose_value_mg_dl": str(v)})
+                for t, v in _hourly(datetime(2024, 1, 1), days)]
+
+    def test_values_are_looked_up_backward_in_time(self):
+        # Four weekly segments from Jan 1; A1C and BMI are recorded on Jan 10.
+        patient = _real_patient(
+            "A1", glooko=self._glooko(),
+            dx=[(datetime(2024, 1, 10), {"current_icd10_list": "E10.9, I10", "bmi_calc": "24",
+                                         "gender": "F", "birth_date": "1990-01-01"})],
+            **{A1C: [(datetime(2024, 1, 10), {"a1cvalue": "8.1"})],
+               SOCIAL: [(datetime(2023, 1, 1), {"smoking_frequency": "Never"})],
+               "glooko_bolus": [(datetime(2024, 1, d), {"insulin_delivered_u": "4",
+                                                        "carbs_input_g": "0"})
+                                for d in (1, 2, 3, 4, 15)]})
+        (sample,) = self._audit(patient)
+        assert sample["segments"] == 4 and sample["label"] == 0
+        present = sample["present"]
+        assert present["a1c"] == present["bmi"] == present["diabetes_type"] == 3
+        assert present["insulin_any"] == 2 and present["insulin_half_days"] == 1
+        assert present["carbs_any"] == 0  # a bolus with 0 g of carbs is not a carb entry
+        assert present["smoking"] == present["age"] == present["sex"] == 4
+        assert present["alcohol"] == present["race"] == 0
+        assert sample["conditions"] == ["hypertension", "type 1 diabetes"]
+
+    def test_rows_near_a_dka_are_left_out(self):
+        dka = datetime(2023, 12, 1)
+        patient = _real_patient(
+            "A2", glooko=self._glooko(),
+            dx=[(dka, {"current_icd10_list": "E10.10", "pat_enc_csn_id": "7"}),
+                (dka, {"current_icd10_list": "E10.9"}),  # same day as the DKA
+                # Coded in the DKA encounter, but dated three weeks later.
+                (datetime(2023, 12, 22), {"current_icd10_list": "I10", "pat_enc_csn_id": "7"})],
+            **{A1C: [(datetime(2023, 12, 3), {"a1cvalue": "12.0"})]})
+        (sample,) = self._audit(patient)
+        assert sample["label"] == 1 and sample["segments"] == 4
+        assert sample["present"]["a1c"] == 0
+        assert sample["present"]["a1c_no_dka_rule"] == 4
+        assert sample["present"]["any_diagnosis"] == 0 and sample["conditions"] == []
+
+    def test_lookback_and_no_segments(self):
+        from datetime import timedelta
+
+        old = {A1C: [(datetime(2023, 7, 10), {"a1cvalue": "7.0"})]}
+        patient = _real_patient("A3", glooko=self._glooko(), **old)
+        # 180 days from Jul 10 is Jan 6: too old for every segment end (from Jan 8).
+        assert self._audit(patient)[0]["present"]["a1c"] == 0
+        longer = self._audit(patient, a1c_lookback=timedelta(days=183))
+        assert longer[0]["present"]["a1c"] == 1  # Jan 8 only
+        assert self._audit(_real_patient("A4", **old)) == []
+
+    def test_summary(self):
+        from pyhealth.tasks.dka_osf_features import SEGMENT_FEATURES, summarize_feature_audit
+
+        def sample(label, segments, a1c, conditions=()):
+            return {"label": label, "segments": segments, "conditions": list(conditions),
+                    "present": {**dict.fromkeys(SEGMENT_FEATURES, 0), "a1c": a1c}}
+
+        stats = summarize_feature_audit([
+            sample(1, 4, 2, ["hypertension"]), sample(1, 8, 0), sample(0, 2, 2)])
+        assert stats["patients"] == {0: 1, 1: 2} and stats["segments"] == {0: 2, 1: 12}
+        assert stats["features"]["a1c"] == {0: (1, 1.0), 1: (1, 0.25)}  # patients weigh equally
+        assert stats["conditions"]["hypertension"] == {0: 0, 1: 1}

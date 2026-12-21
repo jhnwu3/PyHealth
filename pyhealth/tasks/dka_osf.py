@@ -1038,20 +1038,19 @@ class DKAGlucoseClassificationOSF(BaseTask):
         """The same tables as :class:`DKAGlucoseWindowsOSF`, so caches are shared."""
         return [DX_TABLE, BASEPOP_TABLE, DEXCOM_TABLE, GLOOKO_CGM_TABLE]
 
-    def __call__(self, patient: Any) -> List[Dict[str, Any]]:
-        """Builds one sample per usable segment.
-
-        Args:
-            patient: A :class:`~pyhealth.data.Patient`.
+    def segments(
+        self, patient: Any
+    ) -> Tuple[List[Tuple[datetime, int, int]], List[datetime], np.ndarray]:
+        """The patient's usable segments.
 
         Returns:
-            Samples with ``patient_id``, ``record_id`` (patient and segment
-            start date), ``glucose`` and ``label``.
+            ``(segments, starts, means)``: each segment as ``(start, lo, hi)``,
+            where ``starts[lo:hi]`` and ``means[lo:hi]`` are its steps from
+            :func:`binned_cgm`.
         """
         starts, means = binned_cgm(patient, self.resolution)
         if not starts:
-            return []
-        label = dka_label(patient)
+            return [], starts, means
         dkas = dka_times(patient)
         starts_arr = np.array(starts, dtype=object)
         first, last = starts[0], starts[-1]
@@ -1069,6 +1068,22 @@ class DKAGlucoseClassificationOSF(BaseTask):
         if self.max_segments is not None and len(segments) > self.max_segments:
             keep = np.linspace(0, len(segments) - 1, self.max_segments).round().astype(int)
             segments = [segments[i] for i in sorted(set(keep))]
+        return segments, starts, means
+
+    def __call__(self, patient: Any) -> List[Dict[str, Any]]:
+        """Builds one sample per usable segment.
+
+        Args:
+            patient: A :class:`~pyhealth.data.Patient`.
+
+        Returns:
+            Samples with ``patient_id``, ``record_id`` (patient and segment
+            start date), ``glucose`` and ``label``.
+        """
+        segments, starts, means = self.segments(patient)
+        if not segments:
+            return []
+        label = dka_label(patient)
         samples = []
         for t, lo, hi in segments:
             values = np.full((self.steps, 1), np.nan)

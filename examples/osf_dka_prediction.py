@@ -23,6 +23,12 @@ Examples:
         python examples/osf_dka_prediction.py --root ... --cache-dir ... \\
             --task cohort --window-days 14 --horizon-days 30
 
+    Check EHR and insulin features before training on them: how many CGM
+    segments have each one, for patients with and without DKA::
+
+        python examples/osf_dka_prediction.py --root ... --cache-dir ... \\
+            --task feature-audit --window-days 14 --exclude-days 14 --max-segments 8
+
     Prepare (link and flatten the glucose exports, write the config) and run
     in one call; later calls skip what is up to date::
 
@@ -129,10 +135,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--task",
-        choices=["prediction", "sanity", "glucose-windows", "glucose-classification", "cohort"],
+        choices=["prediction", "sanity", "glucose-windows", "glucose-classification", "cohort",
+                 "feature-audit"],
         default="prediction",
         help="cohort: one row per patient, prints CGM and DKA-timing counts "
-             "(same --window-days and --horizon-days as glucose-windows).",
+             "(same --window-days and --horizon-days as glucose-windows). "
+             "feature-audit: how often CGM segments have insulin, A1C, BMI and "
+             "other EHR features, with and without DKA.",
     )
     parser.add_argument("--window-days", type=int, default=14,
                         help="glucose-windows and glucose-classification: days of CGM input.")
@@ -263,6 +272,39 @@ def print_cohort(stats: dict) -> None:
     print(f"  positive windows, any DKA (upper bound): {s['positive_windows_any_dka']}")
 
 
+def print_feature_audit(stats: dict) -> None:
+    """Prints :func:`summarize_feature_audit` with small counts hidden."""
+    from pyhealth.tasks.dka_osf_features import SEGMENT_FEATURES
+
+    n = stats["patients"]
+
+    def cell(count, total):
+        if count == 0:
+            return "0"
+        if 0 < count < 11:
+            return "<11"
+        if 0 < total - count < 11:
+            return "all but <11"
+        return f"{count} ({100 * count / total:.0f}%)"
+
+    print("Feature audit (CGM segments; label = any DKA code):")
+    print(f"  patients: DKA {n[1]}, no DKA {n[0]}")
+    print(f"  segments: DKA {stats['segments'][1]}, no DKA {stats['segments'][0]}")
+    print("  Patients with it in any segment, and the average share of a patient's segments:")
+    print(f"  {'feature':<42}{'DKA pts':>13}{'no DKA pts':>13}"
+          f"{'DKA segs':>10}{'no DKA':>8}{'gap':>6}")
+    for name, text in SEGMENT_FEATURES.items():
+        (k1, s1), (k0, s0) = stats["features"][name][1], stats["features"][name][0]
+        gap = 100 * (s1 - s0)
+        note = "  LEAK RISK" if abs(gap) >= 15 else ""
+        note += "  RARE" if max(s1, s0) < 0.3 else ""
+        print(f"  {text:<42}{cell(k1, n[1]):>13}{cell(k0, n[0]):>13}"
+              f"{100 * s1:>9.0f}%{100 * s0:>7.0f}%{gap:>+6.0f}{note}")
+    print("  Conditions known by the last segment (a difference here is signal, not a fault):")
+    for name, by_label in stats["conditions"].items():
+        print(f"  {name:<42}{cell(by_label[1], n[1]):>13}{cell(by_label[0], n[0]):>13}")
+
+
 def print_patient_results(trainer, test, batch_size, get_dataloader) -> dict:
     """Patient-level test metrics: each patient's score is their mean segment score."""
     from pyhealth.metrics.binary import binary_metrics_fn
@@ -352,12 +394,14 @@ def main() -> None:
         from pyhealth.datasets import OSFDKADataset, PatientSplit
         from pyhealth.tasks import (
             DKACohortOSF,
+            DKAFeatureAuditOSF,
             DKAGlucoseClassificationOSF,
             DKAGlucoseWindowsOSF,
             DKAPredictionOSF,
             DKASanityCheckOSF,
         )
         from pyhealth.tasks.dka_osf import summarize_cohort
+        from pyhealth.tasks.dka_osf_features import summarize_feature_audit
 
         device = pick_device(args.device, torch)
         print(f"  device: {device}")
@@ -407,6 +451,13 @@ def main() -> None:
                 horizon=timedelta(days=args.horizon_days),
             )
             print(f"  task: {task.task_name}")
+        elif args.task == "feature-audit":
+            task = DKAFeatureAuditOSF(
+                window=timedelta(days=args.window_days),
+                exclude=timedelta(days=args.exclude_days),
+                max_segments=args.max_segments,
+            )
+            print(f"  task: {task.task_name}, max segments: {args.max_segments or 'all'}")
         else:
             task = DKAPredictionOSF(glucose=args.glucose)
             print(f"  task: {task.task_name}")
@@ -444,6 +495,9 @@ def main() -> None:
             return
         if args.task == "cohort":
             print_cohort(summarize_cohort(dataset.set_task(task)))
+            return
+        if args.task == "feature-audit":
+            print_feature_audit(summarize_feature_audit(dataset.set_task(task)))
             return
         # Processors are fitted on the training patients only. Splitting by
         # patient keeps one patient's overlapping windows in a single split;
