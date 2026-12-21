@@ -101,12 +101,14 @@ from pathlib import Path
 
 import numpy as np
 
-# On macOS, xgboost and torch each bring an OpenMP runtime. Loading xgboost's
-# first lets the two share a process; loading torch's first crashes the fit.
-try:
-    import xgboost  # noqa: F401
-except Exception:  # noqa: BLE001 - optional; --model XGBoost reports it
-    pass
+# On macOS, xgboost and torch each bring an OpenMP runtime, and having both can
+# crash either. So load xgboost only for runs that use it, before torch, and
+# keep torch to one CPU thread in those runs (see main).
+if {"XGBoost", "all"} & {arg.split("=")[-1] for arg in sys.argv}:
+    try:
+        import xgboost  # noqa: F401
+    except Exception:  # noqa: BLE001 - optional; --model XGBoost reports it
+        pass
 
 sys.path.insert(0, str(Path(__file__).parent))
 from osf_dka_debug import RunDiagnostics  # noqa: E402
