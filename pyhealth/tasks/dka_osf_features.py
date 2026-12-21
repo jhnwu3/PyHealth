@@ -7,7 +7,21 @@ without DKA, before a model is trained on them.
 """
 
 from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
+from typing import (
+    Any,
+    Callable,
+    ClassVar,
+    Dict,
+    Iterable,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
+
+import numpy as np
 
 from .base_task import BaseTask
 from .dka_osf import (
@@ -21,7 +35,9 @@ from .dka_osf import (
     dka_label,
     dka_times,
     event_time,
+    first_present,
     is_dka_code,
+    parse_datetime,
     split_codes,
     to_float,
 )
@@ -212,6 +228,10 @@ class PatientFeatures:
 
         self.fixed = {"age": ever("birth_date"), "sex": ever("gender"),
                       "race": ever("pt_race"), "insurance": ever("payor_name")}
+        self.birth = parse_datetime(first_present(ehr, "birth_date"))
+        gender = str(first_present(ehr, "gender") or "").strip().upper()
+        #: 1.0 female, 0.0 male, None if missing or neither.
+        self.female = {"F": 1.0, "M": 0.0}.get(gender[:1])
         self.insulin_days = _logged_days(patient, INSULIN_COLUMNS)
         self.carb_days = _logged_days(patient, CARB_COLUMNS)
 
@@ -370,3 +390,208 @@ def summarize_feature_audit(samples: Iterable[Dict[str, Any]]) -> Dict[str, Any]
             for name in CONDITION_GROUPS
         },
     }
+
+
+def hourly_amounts(
+    patient: Any, kind: str, resolution: timedelta = timedelta(hours=1)
+) -> Dict[datetime, float]:
+    """Logged insulin units or carb grams per ``resolution`` step.
+
+    The same dose can appear in several tables (a pump that reports to both
+    Dexcom and Glooko, or a bolus calculator's carbs in the food log), so
+    steps take the largest source, not the sum of them. For insulin the
+    sources are Dexcom, and Glooko's boluses, basal and manual doses together;
+    for carbs, each table. Basal insulin is spread over its duration, up to a
+    day.
+
+    Args:
+        patient: A :class:`~pyhealth.data.Patient`.
+        kind: ``"insulin"`` or ``"carbs"``.
+        resolution: Step length; must divide a day.
+
+    Returns:
+        ``{step start: amount}`` for steps with an amount above zero.
+    """
+    import polars as pl
+
+    step = f"{int(resolution.total_seconds())}s"
+    sources: Dict[str, List[Any]] = {}
+    for table, column in INSULIN_COLUMNS if kind == "insulin" else CARB_COLUMNS:
+        if column == "rate":
+            continue  # read with the basal doses below
+        frame = patient.get_events(event_type=table, return_df=True)
+        if not frame.height:
+            continue
+
+        def number(name: str) -> "pl.Expr":
+            if f"{table}/{name}" not in frame.columns:
+                return pl.lit(None, dtype=pl.Float64)
+            x = pl.col(f"{table}/{name}").cast(pl.String).str.strip_chars()
+            x = x.cast(pl.Float64, strict=False)
+            return pl.when(x.is_finite()).then(x)
+
+        rows = frame.select(
+            pl.col("timestamp"),
+            number(column).alias("amount"),
+            (number("rate") if table == "glooko_basal" else pl.lit(None, dtype=pl.Float64))
+            .alias("rate"),
+            (number("duration_minutes") if table == "glooko_basal"
+             else pl.lit(None, dtype=pl.Float64)).alias("minutes"),
+        ).with_columns(
+            pl.coalesce("amount", pl.col("rate") * pl.col("minutes") / 60).alias("amount")
+        ).filter(pl.col("timestamp").is_not_null() & (pl.col("amount") > 0))
+        if table == "glooko_basal":
+            unit = resolution / timedelta(minutes=1)
+            most = timedelta(days=1) // resolution
+            rows = rows.with_columns(
+                (pl.col("minutes").fill_null(0) / unit).ceil().clip(1, most)
+                .cast(pl.Int64).alias("n")
+            ).with_columns(
+                pl.col("amount") / pl.col("n"), pl.int_ranges(0, pl.col("n")).alias("k")
+            ).explode("k").with_columns(
+                pl.col("timestamp") + pl.col("k") * pl.lit(resolution)
+            )
+        source = "glooko" if kind == "insulin" and table != DEXCOM_TABLE else table
+        sources.setdefault(source, []).append(
+            rows.select(pl.col("timestamp").dt.truncate(step), "amount"))
+    amounts: Dict[datetime, float] = {}
+    for frames in sources.values():
+        total = pl.concat(frames).group_by("timestamp").agg(pl.col("amount").sum())
+        for time, amount in total.iter_rows():
+            amounts[time] = max(amount, amounts.get(time, 0.0))
+    return amounts
+
+
+class DKAMultimodalClassificationOSF(DKAGlucoseClassificationOSF):
+    """Classifies CGM segments by DKA history, from glucose, insulin and EHR data.
+
+    The segments, label and class weighting are those of
+    :class:`DKAGlucoseClassificationOSF`. Each segment adds what was known
+    about the patient by its end:
+
+    - ``glucose``: mean glucose per step, NaN for steps without a reading.
+    - ``treatment``: insulin units and carb grams per step, as
+      ``log(1 + amount)``. On a day with any insulin logged, steps without a
+      dose are 0; on a day with none, they are NaN, since nothing logged is
+      not the same as nothing taken. Carbs likewise.
+    - ``labs``: the latest A1C and BMI in their look-backs, NaN if none.
+    - ``conditions``: the :data:`CONDITION_GROUPS` diagnosed so far, plus
+      ``"any diagnosis"``, so no recorded diagnosis differs from none of
+      these conditions.
+    - ``basics``: age at the segment's end (at most 90) and 1 for female, 0
+      for male, NaN if unknown.
+
+    EHR rows within ``exclude`` of a DKA, or from an encounter with a DKA
+    code, are never used. Nothing is imputed here: the processors fill gaps
+    with training means and flag them, and
+    :class:`~pyhealth.models.MultimodalStageAttentionNet` masks them.
+
+    Views: ``"dense"`` for the neural models and ``"tabular"``, with window
+    summaries of the two series, for tree and linear models.
+
+    Args:
+        fields: The inputs to add to ``glucose``. Defaults to all four.
+        a1c_lookback: Oldest A1C to use. Defaults to 180 days.
+        bmi_lookback: Oldest BMI to use. Defaults to 365 days.
+        **kwargs: As for :class:`DKAGlucoseClassificationOSF`.
+
+    Examples:
+        >>> from pyhealth.models import MultimodalStageAttentionNet
+        >>> from pyhealth.tasks import DKAMultimodalClassificationOSF
+        >>> task = DKAMultimodalClassificationOSF(
+        ...     max_segments=8, model=MultimodalStageAttentionNet)
+        >>> dataset = OSFDKADataset(root="/path/to/osf_dka_csv", tables=task.tables(),
+        ...                         cache_dir="/path/to/protected/cache")
+        >>> train, val, test = dataset.set_task(task, split=PatientSplit())
+    """
+
+    task_name: str = "DKAMultimodalClassificationOSF"
+
+    _STATIC: ClassVar[Dict[str, Any]] = {
+        "labs": ("dense_static", {"normalize": True, "missing_indicator": True}),
+        "conditions": "multi_hot",
+        "basics": ("dense_static", {"normalize": True, "missing_indicator": True}),
+    }
+    views: ClassVar[Dict[str, Dict[str, Any]]] = {
+        "dense": {
+            "glucose": ("dense_series", {
+                "forward_fill": True, "normalize": True, "missing_indicator": True}),
+            # A dose must not be carried into the next hours.
+            "treatment": ("dense_series", {
+                "forward_fill": False, "normalize": True, "missing_indicator": True}),
+            **_STATIC,
+        },
+        "tabular": {
+            "glucose": ("tabular_series", {"forward_fill": True, "normalize": True}),
+            "treatment": ("tabular_series", {"forward_fill": False, "normalize": True}),
+            **_STATIC,
+        },
+    }
+    default_view: ClassVar[str] = "dense"
+
+    FIELDS: ClassVar[Tuple[str, ...]] = ("treatment", "labs", "conditions", "basics")
+
+    def __init__(
+        self,
+        fields: Sequence[str] = FIELDS,
+        a1c_lookback: timedelta = timedelta(days=180),
+        bmi_lookback: timedelta = timedelta(days=365),
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        unknown = sorted(set(fields) - set(self.FIELDS))
+        if unknown:
+            raise ValueError(f"Unknown fields {unknown}; choose from {list(self.FIELDS)}.")
+        self.fields = tuple(f for f in self.FIELDS if f in fields)
+        self.a1c_lookback = a1c_lookback
+        self.bmi_lookback = bmi_lookback
+        self.input_schema = {
+            key: spec for key, spec in self.input_schema.items()
+            if key == "glucose" or key in self.fields
+        }
+
+    def tables(self) -> List[str]:
+        """:data:`FEATURE_TABLES`, as for :class:`DKAFeatureAuditOSF`."""
+        return list(FEATURE_TABLES)
+
+    def _amounts(self, start: datetime, logged: Dict[datetime, float], days: Set[Any]) -> Any:
+        """One treatment column: NaN on days with nothing logged."""
+        times = [start + k * self.resolution for k in range(self.steps)]
+        return np.log1p([
+            logged.get(t, 0.0) if t.date() in days else np.nan for t in times
+        ])
+
+    def __call__(self, patient: Any) -> List[Dict[str, Any]]:
+        """Builds one sample per usable segment, with the fields above."""
+        samples = super().__call__(patient)
+        if not samples:
+            return []
+        known = PatientFeatures(patient, self.exclude)
+        logs = []
+        if "treatment" in self.fields:
+            for kind in ("insulin", "carbs"):
+                amounts = hourly_amounts(patient, kind, self.resolution)
+                logs.append((amounts, {t.date() for t in amounts}))
+        nan = float("nan")
+        for sample in samples:
+            start = datetime.strptime(sample["record_id"].rsplit("_", 1)[1], "%Y%m%d")
+            end = start + self.window
+            extra: Dict[str, Any] = {}
+            if logs:
+                extra["treatment"] = {
+                    "time": list(self._times),
+                    "values": np.stack([self._amounts(start, *log) for log in logs], axis=1),
+                }
+            a1c = latest(known.a1c, end, self.a1c_lookback)
+            bmi = latest(known.bmi, end, self.bmi_lookback)
+            extra["labs"] = {"values": [[nan if a1c is None else a1c,
+                                         nan if bmi is None else bmi]]}
+            codes = known.codes_before(end)
+            extra["conditions"] = (
+                sorted(condition_groups(codes)) + ["any diagnosis"] if codes else [])
+            age = (end - known.birth) / timedelta(days=365.25) if known.birth else nan
+            extra["basics"] = {"values": [[
+                min(age, 90.0) if 0 <= age <= 120 else nan,
+                nan if known.female is None else known.female]]}
+            sample.update({key: extra[key] for key in self.fields})
+        return samples

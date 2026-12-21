@@ -448,7 +448,7 @@ DENSE_MODELS = [
     "AdaCare", "MultimodalAdaCare", "ConCare", "GRASP", "Agent", "JambaEHR",
     "StageNet", "StageAttentionNet", "MLP", "LogisticRegression", "KnowRare",
     "BEHRT", "BiteNet", "UDC", "CNN", "GCN", "GAT", "Deepr", "EHRMamba",
-    "MAESTRO",
+    "MAESTRO", "MultimodalStageAttentionNet",
 ]
 # Dense models whose prediction for a stay may change with its batch, so the
 # padding test skips them: GRASP clusters the patients of a batch, Agent

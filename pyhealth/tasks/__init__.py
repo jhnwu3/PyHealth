@@ -128,7 +128,10 @@ from .dka_osf import (
     DKAPredictionOSF as DKAPredictionOSF,
     DKASanityCheckOSF as DKASanityCheckOSF,
 )
-from .dka_osf_features import DKAFeatureAuditOSF as DKAFeatureAuditOSF
+from .dka_osf_features import (
+    DKAFeatureAuditOSF as DKAFeatureAuditOSF,
+    DKAMultimodalClassificationOSF as DKAMultimodalClassificationOSF,
+)
 # New exports must use the redundant `X as X` form: this module has no
 # __all__, and the PR lint gate flags F401 on newly added import lines.
 from .disease_progression_mimic4 import (

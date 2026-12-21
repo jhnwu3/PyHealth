@@ -63,6 +63,15 @@ Examples:
         python examples/osf_dka_prediction.py ... --task glucose-classification \\
             --train --model RNN --window-days 14 --exclude-days 14
 
+    Add insulin, carbs, A1C, BMI, conditions, age and sex to each segment, and
+    train the small multimodal model. It hides inputs at random in training
+    (``--modality-dropout``) and is tested again with inputs hidden. A data
+    check (class balance, patient overlap, missingness per label) comes
+    before training; ``--count-only`` stops after it::
+
+        python examples/osf_dka_prediction.py ... --task multimodal --train \\
+            --max-segments 8 --batch-size 64 --lr 1e-3 --patience 5
+
     Compare models on the same patient split: ``--model all`` (XGBoost,
     LogisticRegression, RNN, Transformer, StageNet, StageAttentionNet) or a
     list such as ``--model XGBoost RNN``. XGBoost and LogisticRegression read
@@ -136,10 +145,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--task",
         choices=["prediction", "sanity", "glucose-windows", "glucose-classification", "cohort",
-                 "feature-audit"],
+                 "multimodal", "feature-audit"],
         default="prediction",
         help="cohort: one row per patient, prints CGM and DKA-timing counts "
              "(same --window-days and --horizon-days as glucose-windows). "
+             "multimodal: glucose-classification plus insulin, carbs, A1C, BMI, "
+             "conditions, age and sex. "
              "feature-audit: how often CGM segments have insulin, A1C, BMI and "
              "other EHR features, with and without DKA.",
     )
@@ -159,12 +170,22 @@ def parse_args() -> argparse.Namespace:
         "--model",
         nargs="+",
         choices=MODEL_CHOICES + ["all"],
-        default=["RNN"],
+        default=None,
         help="glucose tasks: one or more models, trained and tested in turn on the "
              "same patient split, then compared. 'all' is "
              f"{' '.join(ALL_MODELS)}. XGBoost and LogisticRegression read "
-             "window summaries (tabular view), the others the hourly series.",
+             "window summaries (tabular view), the others the hourly series. "
+             "Default: RNN, or MultimodalStageAttentionNet for --task multimodal.",
     )
+    parser.add_argument("--fields", nargs="+", default=["treatment", "labs", "conditions", "basics"],
+                        choices=["treatment", "labs", "conditions", "basics"],
+                        help="multimodal: inputs to add to glucose (treatment: insulin and carbs; "
+                             "labs: A1C and BMI; basics: age and sex).")
+    parser.add_argument("--modality-dropout", type=float, default=0.3,
+                        help="MultimodalStageAttentionNet: chance of hiding each input in training.")
+    parser.add_argument("--patience", type=int, default=None,
+                        help="Stop after this many epochs without a better validation ROC-AUC.")
+    parser.add_argument("--weight-decay", type=float, default=0.0)
     parser.add_argument("--xgb-trees", type=int, default=1000,
                         help="XGBoost: most trees (early stopping on validation PR-AUC).")
     parser.add_argument("--train", action="store_true", help="Train and evaluate (an MLP, or --model for the glucose tasks).")
@@ -200,8 +221,9 @@ def parse_args() -> argparse.Namespace:
 
 
 MODEL_CHOICES = ["XGBoost", "LogisticRegression", "RNN", "Transformer", "StageNet",
-                 "StageAttentionNet", "RNN_V2"]
-ALL_MODELS = MODEL_CHOICES[:-1]
+                 "StageAttentionNet", "RNN_V2", "MultimodalStageAttentionNet"]
+ALL_MODELS = MODEL_CHOICES[:6]
+SEGMENT_TASKS = ("glucose-classification", "multimodal")
 # The task view each model reads, where it isn't the model's first accepted view.
 MODEL_VIEWS = {"XGBoost": "tabular", "LogisticRegression": "tabular"}
 
@@ -325,7 +347,8 @@ def print_patient_results(trainer, test, batch_size, get_dataloader) -> dict:
         return {}
     results = binary_metrics_fn(truth, mean, metrics=["roc_auc", "pr_auc"])
     for metric, value in results.items():
-        print(f"  {metric}: {value:.4f}")
+        low, high = bootstrap_interval(truth, mean, metric)
+        print(f"  {metric}: {value:.4f} (95% interval {low:.2f} to {high:.2f})")
     return results
 
 
@@ -354,6 +377,86 @@ def print_splits(train, val, test) -> None:
               f"{float(weight.reshape(-1)[0]):.2f}")
 
 
+# Column names of the numeric inputs, for the data check.
+FIELD_COLUMNS = {"glucose": ["glucose"], "treatment": ["insulin", "carbs"],
+                 "labs": ["A1C", "BMI"], "basics": ["age", "sex"]}
+
+
+def check_splits(train, val, test) -> None:
+    """Checks the prepared samples before training; stops if patients overlap.
+
+    Prints the class balance by segment and by patient, how much a few
+    patients dominate, and how often each input is measured per label (in the
+    training split). Counts and shares only.
+    """
+    print("Data check:")
+    parts = {"train": train, "validation": val, "test": test}
+    labels = {name: {} for name in parts}  # patient -> segment labels
+    for name, part in parts.items():
+        for s in part:
+            labels[name].setdefault(s["patient_id"], []).append(int(s["label"].item()))
+    ids = [set(by) for by in labels.values()]
+    if ids[0] & ids[1] or ids[0] & ids[2] or ids[1] & ids[2]:
+        raise ValueError("The same patient is in more than one split.")
+    print("  no patient is in two splits: ok")
+    share = {}
+    for name, by_patient in labels.items():
+        n = sum(map(len, by_patient.values()))
+        positive = sum(map(sum, by_patient.values()))
+        patients = sum(1 for v in by_patient.values() if any(v))
+        share[name] = 100 * positive / n if n else 0.0
+        largest = sorted(map(len, by_patient.values()), reverse=True)
+        top = largest[:max(1, len(largest) // 10)]
+        print(f"  {name}: DKA {share[name]:.0f}% of segments, "
+              f"{100 * patients / max(len(by_patient), 1):.0f}% of patients; "
+              f"largest 10% of patients hold {100 * sum(top) / max(n, 1):.0f}% of segments")
+        if not 0 < positive < n:
+            print(f"    WARNING: {name} has only one label, so its ROC-AUC is undefined")
+        if n and sum(top) > 0.25 * n:
+            print("    WARNING: a few patients dominate; use --max-segments")
+    if max(share.values()) - min(share.values()) > 10:
+        print("  WARNING: the DKA share differs by more than 10 points between splits")
+
+    measured = {0: Counter(), 1: Counter()}
+    total = Counter()
+    for s in train:
+        label = int(s["label"].item())
+        total[label] += 1
+        for key, processor in train.input_processors.items():
+            value = s[key][0] if isinstance(s[key], tuple) else s[key]
+            if key == "conditions":
+                measured[label]["any diagnosis"] += float((value != 0).any())
+            elif key in FIELD_COLUMNS and getattr(processor, "missing_indicator", False):
+                # Flags follow the values; tabular series hold the measured share last.
+                k = processor.n_features
+                tabular = hasattr(processor, "summaries")
+                seen = value[-k:] if tabular else 1 - value[..., k:]
+                if seen.dim() > 1:
+                    seen = seen.mean(dim=0)
+                for column, x in zip(FIELD_COLUMNS[key], seen.tolist()):
+                    measured[label][column] += x
+    if total[0] and total[1]:
+        print("  Measured in training (hours of a segment, or segments with a value):")
+        print(f"  {'':<16}{'DKA':>8}{'no DKA':>8}{'gap':>6}")
+        for column in measured[0] | measured[1]:
+            a, b = (100 * measured[k][column] / total[k] for k in (1, 0))
+            flag = "  LEAK RISK" if abs(a - b) >= 15 else ""
+            print(f"  {column:<16}{a:>7.0f}%{b:>7.0f}%{a - b:>+6.0f}{flag}")
+
+
+def bootstrap_interval(truth, scores, metric, rounds: int = 1000):
+    """95% interval of a metric over resampled test patients; no retraining."""
+    from pyhealth.metrics.binary import binary_metrics_fn
+
+    rng = np.random.default_rng(0)
+    values = []
+    for _ in range(rounds):
+        pick = rng.integers(0, len(truth), len(truth))
+        if 0 < truth[pick].sum() < len(pick):
+            values.append(binary_metrics_fn(truth[pick], scores[pick], metrics=[metric])[metric])
+    return np.percentile(values, [2.5, 97.5])
+
+
 def print_comparison(rows: list, test, path) -> None:
     """One line per model: test metrics per segment and per patient."""
     positives = sum(int(s["label"].item()) for s in test)
@@ -362,13 +465,13 @@ def print_comparison(rows: list, test, path) -> None:
     print(f"  chance PR-AUC: {positives / max(len(test), 1):.4f} per segment, "
           f"{sum(patients.values()) / max(len(patients), 1):.4f} per patient")
     cols = ["segment roc_auc", "segment pr_auc", "patient roc_auc", "patient pr_auc"]
-    print(f"  {'model':<20}" + "".join(f"{c:>17}" for c in cols) + f"{'minutes':>9}")
+    print(f"  {'model':<30}" + "".join(f"{c:>17}" for c in cols) + f"{'minutes':>9}")
     for row in rows:
         cells = "".join(
             f"{row[c]:>17.4f}" if isinstance(row.get(c), float) else f"{'-':>17}" for c in cols
         )
         status = "" if row["status"] == "ok" else f"  ({row['status']})"
-        print(f"  {row['model']:<20}{cells}{row['minutes']:>9.1f}{status}")
+        print(f"  {row['model']:<30}{cells}{row['minutes']:>9.1f}{status}")
     if path is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w", newline="") as f:
@@ -397,6 +500,7 @@ def main() -> None:
             DKAFeatureAuditOSF,
             DKAGlucoseClassificationOSF,
             DKAGlucoseWindowsOSF,
+            DKAMultimodalClassificationOSF,
             DKAPredictionOSF,
             DKASanityCheckOSF,
         )
@@ -406,9 +510,11 @@ def main() -> None:
         device = pick_device(args.device, torch)
         print(f"  device: {device}")
         model_names = list(dict.fromkeys(
-            m for name in args.model for m in (ALL_MODELS if name == "all" else [name])
+            m for name in args.model or (
+                ["MultimodalStageAttentionNet"] if args.task == "multimodal" else ["RNN"])
+            for m in (ALL_MODELS if name == "all" else [name])
         ))
-        glucose_task = args.task in ("glucose-windows", "glucose-classification")
+        glucose_task = args.task in ("glucose-windows", *SEGMENT_TASKS)
         if glucose_task and "XGBoost" in model_names:
             # xgboost's OpenMP and torch's own copy deadlock once both have run
             # parallel loops. Torch on one CPU thread never starts one; the
@@ -430,7 +536,12 @@ def main() -> None:
                     **pick,
                 )
             else:
-                candidate = DKAGlucoseClassificationOSF(
+                multimodal = args.task == "multimodal"
+                if multimodal:
+                    pick["fields"] = args.fields
+                task_class = (DKAMultimodalClassificationOSF if multimodal
+                              else DKAGlucoseClassificationOSF)
+                candidate = task_class(
                     window=timedelta(days=args.window_days),
                     exclude=timedelta(days=args.exclude_days),
                     max_segments=args.max_segments,
@@ -509,6 +620,8 @@ def main() -> None:
             )
             if len(splits) == 1:
                 print_splits(*splits[view])
+                if args.task in SEGMENT_TASKS:
+                    check_splits(*splits[view])
             else:
                 first = next(iter(splits.values()))
                 same = all(len(a) == len(b) for a, b in zip(first, splits[view]))
@@ -574,6 +687,9 @@ def train_and_test(name, split, args, device, output_dir, diag, glucose_task) ->
                 scale_pos_weight=None if args.no_pos_weight else "balanced",
                 random_state=args.seed,
             )
+        elif name == "MultimodalStageAttentionNet":
+            model = models.MultimodalStageAttentionNet(
+                train, modality_dropout=args.modality_dropout)
         elif name == "RNN_V2":
             model = models.RNN_V2(dataset=train, embedding_dim={"glucose": [{"values": 128}]})
         else:
@@ -618,6 +734,8 @@ def train_and_test(name, split, args, device, output_dir, diag, glucose_task) ->
                 epochs=args.epochs,
                 monitor="roc_auc",
                 optimizer_params={"lr": args.lr},
+                weight_decay=args.weight_decay,
+                patience=args.patience,
             )
         if trainer.exp_path:
             print(f"  checkpoints and training log: {trainer.exp_path}")
@@ -636,10 +754,22 @@ def train_and_test(name, split, args, device, output_dir, diag, glucose_task) ->
         row = {"status": "ok",
                "segment roc_auc": float(results.get("roc_auc", float("nan"))),
                "segment pr_auc": float(results.get("pr_auc", float("nan")))}
-        if args.task == "glucose-classification":
+        if args.task in SEGMENT_TASKS:
             per_patient = print_patient_results(trainer, test, args.batch_size, get_dataloader)
             for metric, value in per_patient.items():
                 row[f"patient {metric}"] = float(value)
+        if name == "MultimodalStageAttentionNet" and len(model.feature_keys) > 1:
+            # The same trained model with inputs hidden: what does each add?
+            keys = model.feature_keys
+            print("Same model with inputs hidden at test time:")
+            for title, hidden in [
+                ("glucose only", [k for k in keys if k != "glucose"]),
+                ("without glucose", ["glucose"]),
+                *[(f"without {k}", [k]) for k in keys if k != "glucose"],
+            ]:
+                print(f"[{title}]")
+                with model.hide(*hidden):
+                    print_patient_results(trainer, test, args.batch_size, get_dataloader)
     if device == "mps":
         torch.mps.empty_cache()
     return row

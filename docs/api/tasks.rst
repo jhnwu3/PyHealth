@@ -167,7 +167,7 @@ output, which only RNN_V2 has.
      - Padded ``(value, mask)`` and a static vector, same values as ``jagged``
      - RNN, MultimodalRNN, Transformer, TCN, RETAIN, MultimodalRETAIN,
        AdaCare, MultimodalAdaCare, ConCare, StageNet, StageAttentionNet,
-       GRASP, Agent, JambaEHR, KnowRare, BEHRT, BiteNet, UDC, CNN, GCN, GAT,
+       MultimodalStageAttentionNet, GRASP, Agent, JambaEHR, KnowRare, BEHRT, BiteNet, UDC, CNN, GCN, GAT,
        Deepr, EHRMamba, MAESTRO, MLP, LogisticRegression
    * - ``tabular``
      - One fixed-width vector per stay: each feature's last, mean, minimum and

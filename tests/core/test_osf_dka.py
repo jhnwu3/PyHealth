@@ -789,3 +789,61 @@ class TestFeatureAudit:
         assert stats["patients"] == {0: 1, 1: 2} and stats["segments"] == {0: 2, 1: 12}
         assert stats["features"]["a1c"] == {0: (1, 1.0), 1: (1, 0.25)}  # patients weigh equally
         assert stats["conditions"]["hypertension"] == {0: 0, 1: 1}
+
+
+class TestMultimodalTask:
+    """Glucose, insulin and EHR inputs per segment, on invented patients."""
+
+    def _task(self, **kw):
+        from datetime import timedelta
+
+        from pyhealth.tasks import DKAMultimodalClassificationOSF
+
+        week = timedelta(days=7)
+        return DKAMultimodalClassificationOSF(**{"window": week, "exclude": week, **kw})
+
+    def test_amounts_take_the_largest_source_and_spread_basal(self):
+        from pyhealth.tasks.dka_osf_features import hourly_amounts
+
+        t = datetime(2024, 1, 1, 8)
+        patient = _real_patient(
+            "M1",
+            dexcom=[(t, {"event_kind": "Insulin", "insulin_u": "4"}),
+                    (t, {"event_kind": "EGV", "glucose_mg_dl": "100"})],
+            glooko_bolus=[(t, {"insulin_delivered_u": "4", "carbs_input_g": "30"})],
+            glooko_basal=[(t, {"insulin_delivered_u": "", "rate": "1.5",
+                               "duration_minutes": "120"})],
+            glooko_carbs=[(t, {"carbs_g": "30"})])
+        # Dexcom repeats the 4 u bolus; Glooko's hour is 4 + half of the 3 u basal.
+        assert hourly_amounts(patient, "insulin") == {
+            t: 5.5, datetime(2024, 1, 1, 9): 1.5}
+        assert hourly_amounts(patient, "carbs") == {t: 30.0}
+
+    def test_values_as_of_each_segment(self):
+        glooko = [(t, {"cgm_glucose_value_mg_dl": str(v)})
+                  for t, v in _hourly(datetime(2024, 1, 1), 14)]
+        patient = _real_patient(
+            "M2", glooko=glooko,
+            dx=[(datetime(2024, 1, 10), {"current_icd10_list": "E10.9", "bmi_calc": "24",
+                                         "gender": "Female", "birth_date": "1994-01-01"})],
+            **{A1C: [(datetime(2024, 1, 2), {"a1cvalue": "9.0"}),
+                     (datetime(2024, 1, 9), {"a1cvalue": "7.5"})],
+               "glooko_bolus": [(datetime(2024, 1, 1, 12), {"insulin_delivered_u": "5"})]})
+        first, second = self._task()(patient)
+        assert first["labs"]["values"][0][0] == 9.0 and np.isnan(first["labs"]["values"][0][1])
+        assert second["labs"]["values"] == [[7.5, 24.0]]
+        assert first["conditions"] == []
+        assert second["conditions"] == ["type 1 diabetes", "any diagnosis"]
+        age, female = second["basics"]["values"][0]
+        assert 30 < age < 30.1 and female == 1.0
+        insulin, carbs = first["treatment"]["values"].T
+        assert insulin[12] == pytest.approx(np.log(6)) and insulin[:12].sum() == 0
+        assert np.isnan(insulin[24:]).all()  # nothing logged after day 1: unknown, not 0
+        assert np.isnan(carbs).all()
+
+    def test_fields_and_weight(self):
+        task = self._task(fields=["labs"], view="tabular")
+        assert list(task.input_schema) == ["glucose", "labs"]
+        assert task.output_schema == {"label": ("binary", {"pos_weight": "balanced"})}
+        with pytest.raises(ValueError, match="Unknown fields"):
+            self._task(fields=["zip"])

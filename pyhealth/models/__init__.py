@@ -113,6 +113,9 @@ from .sleepkd import SleepKD as SleepKD
 from .sparcnet import DenseBlock, DenseLayer, SparcNet, TransitionLayer
 from .stagenet import StageNet, StageNetLayer
 from .stagenet_mha import StageAttentionNet, StageNetAttentionLayer
+from .multimodal_stagenet import (
+    MultimodalStageAttentionNet as MultimodalStageAttentionNet,
+)
 from .t3a import T3A as T3A
 from .tcn import TCN, TCNLayer
 from .tpc import TPC as TPC, TPCLayer as TPCLayer
