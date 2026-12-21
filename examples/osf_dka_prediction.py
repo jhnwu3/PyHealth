@@ -70,7 +70,7 @@ Examples:
     before training; ``--count-only`` stops after it::
 
         python examples/osf_dka_prediction.py ... --task multimodal --train \\
-            --max-segments 8 --batch-size 64 --lr 1e-3 --patience 5
+            --batch-size 256 --lr 1e-3 --patience 5
 
     Compare models on the same patient split: ``--model all`` (XGBoost,
     LogisticRegression, RNN, Transformer, StageNet, StageAttentionNet) or a
@@ -413,7 +413,8 @@ def check_splits(train, val, test) -> None:
         if not 0 < positive < n:
             print(f"    WARNING: {name} has only one label, so its ROC-AUC is undefined")
         if n and sum(top) > 0.25 * n:
-            print("    WARNING: a few patients dominate; use --max-segments")
+            print("    note: a few patients hold many of the segments; "
+                  "read the per-patient results too")
     if max(share.values()) - min(share.values()) > 10:
         print("  WARNING: the DKA share differs by more than 10 points between splits")
 
