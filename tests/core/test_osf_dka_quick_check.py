@@ -57,3 +57,22 @@ class TestQuickCheck(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCoverageTable(unittest.TestCase):
+    def test_bins_and_median(self):
+        import sys
+
+        sys.path.insert(0, str(PATH.parent))
+        spec = importlib.util.spec_from_file_location(
+            "osf_dka_prediction", PATH.parent / "osf_dka_prediction.py")
+        prediction = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(prediction)
+        hourly = {1: {"glucose": [0.0, 0.1, 0.3, 0.6, 0.9, 1.0]},
+                  0: {"glucose": [0.0, 0.0, 1.0, 1.0]}}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            prediction.print_coverage(hourly)
+        dka, no_dka = out.getvalue().splitlines()[2:4]
+        self.assertEqual(dka.split()[1:], ["DKA"] + ["17%"] * 6 + ["45%"])
+        self.assertEqual(no_dka.split(), ["no", "DKA", "50%", "0%", "0%", "0%", "0%", "50%", "50%"])

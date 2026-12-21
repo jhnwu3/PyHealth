@@ -441,6 +441,7 @@ def check_splits(train, val, test) -> None:
         print("  WARNING: the DKA share differs by more than 10 points between splits")
 
     measured = {0: Counter(), 1: Counter()}
+    hourly = {0: {}, 1: {}}  # column -> per-segment share of hours measured
     total = Counter()
     for s in train:
         label = int(s["label"].item())
@@ -454,10 +455,13 @@ def check_splits(train, val, test) -> None:
                 k = processor.n_features
                 tabular = hasattr(processor, "summaries")
                 seen = value[-k:] if tabular else 1 - value[..., k:]
-                if seen.dim() > 1:
+                series = seen.dim() > 1
+                if series:
                     seen = seen.mean(dim=0)
                 for column, x in zip(FIELD_COLUMNS[key], seen.tolist()):
                     measured[label][column] += x
+                    if series:
+                        hourly[label].setdefault(column, []).append(x)
     if total[0] and total[1]:
         print("  Measured in training (hours of a segment, or segments with a value):")
         print(f"  {'':<16}{'DKA':>8}{'no DKA':>8}{'gap':>6}")
@@ -465,6 +469,36 @@ def check_splits(train, val, test) -> None:
             a, b = (100 * measured[k][column] / total[k] for k in (1, 0))
             flag = "  LEAK RISK" if abs(a - b) >= 15 else ""
             print(f"  {column:<16}{a:>7.0f}%{b:>7.0f}%{a - b:>+6.0f}{flag}")
+        print_coverage(hourly)
+
+
+# Bins of a segment's share of hours measured: (label, lowest share).
+COVERAGE_BINS = [("0%", 0.0), ("1-24%", 1e-9), ("25-49%", 0.25), ("50-74%", 0.5),
+                 ("75-99%", 0.75), ("100%", 1.0)]
+
+
+def print_coverage(hourly: dict) -> None:
+    """Prints how hourly coverage is spread over segments, per input and label.
+
+    ``hourly[label][column]`` lists each training segment's share of hours
+    with a value. An average of 50% can mean every segment is half full or
+    half the segments are empty; this table tells the two apart.
+    """
+    columns = [c for c in hourly[1] if c in hourly[0]]
+    if not columns:
+        return
+    print("  Coverage per segment (share of training segments by hours measured):")
+    head = "".join(f"{name:>8}" for name, _ in COVERAGE_BINS)
+    print(f"  {'':<16}{'':<7}{head}{'median':>8}")
+    for column in columns:
+        for label, text in ((1, "DKA"), (0, "no DKA")):
+            values = np.asarray(hourly[label][column], dtype=float)
+            edges = [low for _, low in COVERAGE_BINS[1:]]
+            counts = np.bincount(np.searchsorted(edges, values, side="right"),
+                                 minlength=len(COVERAGE_BINS))
+            cells = "".join(f"{100 * c / len(values):>7.0f}%" for c in counts)
+            print(f"  {column if label == 1 else '':<16}{text:<7}{cells}"
+                  f"{100 * np.median(values):>7.0f}%")
 
 
 def print_random_baseline(train, val, test, rounds: int = 1000, seed: int = 0) -> None:
