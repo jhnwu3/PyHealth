@@ -123,6 +123,7 @@ from .deid_ner import DeIDNERTask
 from .dka import DKAPredictionMIMIC4, T1DDKAPredictionMIMIC4
 from .dka_osf import (
     DKACohortOSF as DKACohortOSF,
+    DKAGlucoseClassificationOSF as DKAGlucoseClassificationOSF,
     DKAGlucoseWindowsOSF as DKAGlucoseWindowsOSF,
     DKAPredictionOSF as DKAPredictionOSF,
     DKASanityCheckOSF as DKASanityCheckOSF,

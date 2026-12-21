@@ -49,6 +49,14 @@ Examples:
         python examples/osf_dka_prediction.py ... --task glucose-windows --train \\
             --model StageNet --window-days 14 --horizon-days 30
 
+    Classify 14-day CGM segments (hourly steps) by whether the patient has
+    DKA, leaving out 14 days either side of each DKA, with positive segments
+    up-weighted in the loss (``--no-pos-weight`` turns that off). Test
+    results are printed per segment and per patient (mean segment score)::
+
+        python examples/osf_dka_prediction.py ... --task glucose-classification \\
+            --train --model RNN --window-days 14 --exclude-days 14
+
 Diagnostics: every stage (setup, dataset, task, model, train, evaluate) is
 timed with its peak memory. A failure prints the stage, error type, code
 location and a hint, and exits with the stage's code (see
@@ -62,6 +70,8 @@ import sys
 from collections import Counter
 from datetime import timedelta
 from pathlib import Path
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent))
 from osf_dka_debug import RunDiagnostics  # noqa: E402
@@ -99,13 +109,19 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--task",
-        choices=["prediction", "sanity", "glucose-windows", "cohort"],
+        choices=["prediction", "sanity", "glucose-windows", "glucose-classification", "cohort"],
         default="prediction",
         help="cohort: one row per patient, prints CGM and DKA-timing counts "
              "(same --window-days and --horizon-days as glucose-windows).",
     )
     parser.add_argument("--window-days", type=int, default=14,
-                        help="glucose-windows: days of CGM input.")
+                        help="glucose-windows and glucose-classification: days of CGM input.")
+    parser.add_argument("--exclude-days", type=int, default=14,
+                        help="glucose-classification: days either side of each DKA to leave out.")
+    parser.add_argument("--max-segments", type=int, default=None,
+                        help="glucose-classification: most segments per patient (default all).")
+    parser.add_argument("--no-pos-weight", action="store_true",
+                        help="glucose-classification: don't up-weight positive segments in the loss.")
     parser.add_argument("--horizon-days", type=int, default=30,
                         help="glucose-windows: days ahead to look for a first DKA.")
     parser.add_argument("--stride-days", type=int, default=1,
@@ -210,6 +226,28 @@ def print_cohort(stats: dict) -> None:
     print(f"  positive windows, any DKA (upper bound): {s['positive_windows_any_dka']}")
 
 
+def print_patient_results(trainer, test, batch_size, get_dataloader) -> None:
+    """Patient-level test metrics: each patient's score is their mean segment score."""
+    from pyhealth.metrics.binary import binary_metrics_fn
+
+    y_true, y_prob, _, patient_ids = trainer.inference(
+        get_dataloader(test, batch_size=batch_size, shuffle=False), return_patient_ids=True
+    )
+    scores, labels = {}, {}
+    for pid, truth, prob in zip(patient_ids, y_true.reshape(-1), y_prob.reshape(-1)):
+        scores.setdefault(pid, []).append(float(prob))
+        labels[pid] = int(truth)
+    pids = sorted(scores)
+    truth = np.array([labels[p] for p in pids])
+    mean = np.array([np.mean(scores[p]) for p in pids])
+    print(f"Test results per patient ({len(pids)} patients, {int(truth.sum())} with DKA):")
+    if len(set(truth.tolist())) < 2:
+        print("  skipped: the test patients don't have both labels")
+        return
+    for metric, value in binary_metrics_fn(truth, mean, metrics=["roc_auc", "pr_auc"]).items():
+        print(f"  {metric}: {value:.4f}")
+
+
 def main() -> None:
     args = parse_args()
     diag = RunDiagnostics(args.log_dir)
@@ -227,6 +265,7 @@ def main() -> None:
         from pyhealth.models import MLP
         from pyhealth.tasks import (
             DKACohortOSF,
+            DKAGlucoseClassificationOSF,
             DKAGlucoseWindowsOSF,
             DKAPredictionOSF,
             DKASanityCheckOSF,
@@ -244,6 +283,16 @@ def main() -> None:
                 model=getattr(models, args.model),
             )
             print(f"  task: {task.task_name}, view: {task.view}")
+        elif args.task == "glucose-classification":
+            task = DKAGlucoseClassificationOSF(
+                window=timedelta(days=args.window_days),
+                exclude=timedelta(days=args.exclude_days),
+                max_segments=args.max_segments,
+                pos_weight=None if args.no_pos_weight else "balanced",
+                model=getattr(models, args.model),
+            )
+            print(f"  task: {task.task_name}, view: {task.view}, "
+                  f"positive weighting: {task.pos_weight or 'off'}")
         elif args.task == "cohort":
             task = DKACohortOSF(
                 window=timedelta(days=args.window_days),
@@ -310,12 +359,16 @@ def main() -> None:
                           f"min {counts[0]}, max {counts[-1]}")
         if not train or len({int(s["label"].item()) for s in train}) < 2:
             print("  warning: the training split doesn't have both labels")
+        weight = getattr(train.output_processors.get("label"), "weight", None)
+        if weight is not None:
+            print(f"  positive weight in the loss (training negatives / positives): "
+                  f"{float(weight.reshape(-1)[0]):.2f}")
     if not args.train or args.count_only:
         print("Done (no training).")
         return
 
     with diag.stage("model"):
-        if args.task != "glucose-windows":
+        if args.task not in ("glucose-windows", "glucose-classification"):
             model = MLP(dataset=train)
         elif args.model == "RNN_V2":
             model = models.RNN_V2(dataset=train, embedding_dim={"glucose": [{"values": 128}]})
@@ -363,6 +416,8 @@ def main() -> None:
         print("Test results:")
         for metric, value in results.items():
             print(f"  {metric}: {value:.4f}")
+        if args.task == "glucose-classification":
+            print_patient_results(trainer, test, args.batch_size, get_dataloader)
 
 
 if __name__ == "__main__":

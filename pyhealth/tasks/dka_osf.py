@@ -874,3 +874,210 @@ def summarize_cohort(samples: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         "positive_windows_first_dka": sum(s["positive_windows_first"] for s in cgm),
         "positive_windows_any_dka": sum(s["positive_windows_any"] for s in cgm),
     }
+
+
+def _cgm_expr(column: str) -> "pl.Expr":
+    """A CGM cell as mg/dL in Polars, as :func:`cgm_value` reads it."""
+    import polars as pl
+
+    text = pl.col(column).cast(pl.String).str.strip_chars()
+    lower = text.str.to_lowercase()
+    number = text.str.strip_chars_start("<>=").str.strip_chars().cast(pl.Float64, strict=False)
+    value = (
+        pl.when(lower == "low").then(pl.lit(_CGM_WORDS["low"]))
+        .when(lower == "high").then(pl.lit(_CGM_WORDS["high"]))
+        .otherwise(number)
+    )
+    return pl.when(value.is_nan()).then(None).otherwise(value)
+
+
+def binned_cgm(
+    patient: Any, resolution: timedelta = timedelta(hours=1)
+) -> Tuple[List[datetime], np.ndarray]:
+    """Mean CGM reading per ``resolution`` step, from Dexcom and Glooko.
+
+    Gives the same readings as :func:`cgm_readings` (one per minute and
+    value across both sources), but works on the patient's tables in Polars
+    instead of building an event object per reading, which matters with
+    years of 5-minute readings. Steps start at multiples of ``resolution``
+    from midnight, so ``resolution`` must divide a day.
+
+    Returns:
+        ``(step starts, means)``, sorted, both empty without readings.
+    """
+    if timedelta(days=1) % resolution:
+        raise ValueError("resolution must divide a day")
+    import polars as pl
+
+    try:
+        dexcom = patient.get_events(event_type=DEXCOM_TABLE, return_df=True)
+        glooko = patient.get_events(event_type=GLOOKO_CGM_TABLE, return_df=True)
+    except TypeError:  # a patient object without DataFrame access
+        readings = cgm_readings(patient)
+        if not readings:
+            return [], np.array([])
+        origin = readings[0][0].replace(hour=0, minute=0)
+        index = np.array([(time - origin) // resolution for time, _ in readings])
+        steps, inverse = np.unique(index, return_inverse=True)
+        means = np.bincount(inverse, weights=[v for _, v in readings]) / np.bincount(inverse)
+        return [origin + int(k) * resolution for k in steps], means
+    frames = []
+    kind, glucose = f"{DEXCOM_TABLE}/event_kind", f"{DEXCOM_TABLE}/glucose_mg_dl"
+    if dexcom.height and kind in dexcom.columns and glucose in dexcom.columns:
+        frames.append(
+            dexcom.filter(pl.col(kind).cast(pl.String).str.strip_chars().str.to_uppercase() == "EGV")
+            .select(pl.col("timestamp"), _cgm_expr(glucose).alias("value"))
+        )
+    glucose = f"{GLOOKO_CGM_TABLE}/cgm_glucose_value_mg_dl"
+    if glooko.height and glucose in glooko.columns:
+        frames.append(glooko.select(pl.col("timestamp"), _cgm_expr(glucose).alias("value")))
+    if not frames:
+        return [], np.array([])
+    step = f"{int(resolution.total_seconds())}s"
+    binned = (
+        pl.concat(frames)
+        .drop_nulls()
+        .with_columns(pl.col("timestamp").dt.truncate("1m"))
+        .unique(["timestamp", "value"])
+        .group_by(pl.col("timestamp").dt.truncate(step).alias("start"))
+        .agg(pl.col("value").mean())
+        .sort("start")
+    )
+    return binned["start"].to_list(), binned["value"].to_numpy()
+
+
+class DKAGlucoseClassificationOSF(BaseTask):
+    """Classifies CGM segments by whether the patient has DKA.
+
+    Signal classification, not forecasting: each patient's CGM record is cut
+    into consecutive, non-overlapping segments of ``window``, and every
+    segment takes the patient's label.
+
+    - Input ``glucose``: mean CGM glucose per ``resolution`` step (hourly by
+      default) over the segment, from Dexcom and Glooko combined, as
+      ``{"time": hours since the segment start, "values": [steps, 1]}`` with
+      NaN for steps without a reading. The same input as
+      :class:`DKAGlucoseWindowsOSF`, so the same views and models apply.
+    - Label: 1 if the patient has any DKA code (see :func:`dka_label`), else 0.
+
+    Exclusions:
+        - Segments with readings in fewer than ``min_coverage`` of their steps.
+        - Segments that overlap ``exclude`` either side of any dated DKA, so
+          the glucose of the episode itself can't give the label away.
+        - With ``max_segments``, a patient keeps at most that many segments,
+          spread evenly over their record, so heavy CGM users don't dominate.
+
+    Class weighting:
+        ``pos_weight="balanced"`` (the default) weights positive segments by
+        negatives / positives in the training split, in the loss. Pass a
+        number to fix it, or None for an unweighted loss. Weighting shifts the
+        predicted probabilities, so check calibration before reading them as
+        risks.
+
+    This measures association between glucose patterns and DKA history: a
+    segment may come before or after the patient's DKA. Split by patient
+    (e.g. :class:`~pyhealth.datasets.PatientSplit`), since one patient's
+    segments are alike.
+
+    Args:
+        window: Segment length. Defaults to 14 days.
+        resolution: Step of the glucose series; must divide a day. Defaults
+            to 1 hour.
+        min_coverage: Least fraction of steps with a reading. Defaults to 0.5.
+        exclude: Time either side of each DKA to leave out. Defaults to 14
+            days; ``timedelta(0)`` keeps everything.
+        max_segments: Most segments per patient, or None for all.
+        pos_weight: Positive-class weight in the loss: ``"balanced"``, a
+            number or None.
+        **kwargs: ``view``, ``model`` or ``view_overrides``, passed to
+            :class:`BaseTask`.
+
+    Examples:
+        >>> from pyhealth.datasets import OSFDKADataset, PatientSplit
+        >>> from pyhealth.models import RNN
+        >>> from pyhealth.tasks import DKAGlucoseClassificationOSF
+        >>> task = DKAGlucoseClassificationOSF(model=RNN)
+        >>> dataset = OSFDKADataset(root="/path/to/osf_dka_csv", tables=task.tables(),
+        ...                         cache_dir="/path/to/protected/cache")
+        >>> train, val, test = dataset.set_task(task, split=PatientSplit())
+    """
+
+    task_name: str = "DKAGlucoseClassificationOSF"
+    views: ClassVar[Dict[str, Dict[str, Any]]] = DKAGlucoseWindowsOSF.views
+    default_view: ClassVar[str] = "dense"
+
+    def __init__(
+        self,
+        window: timedelta = timedelta(days=14),
+        resolution: timedelta = timedelta(hours=1),
+        min_coverage: float = 0.5,
+        exclude: timedelta = timedelta(days=14),
+        max_segments: Optional[int] = None,
+        pos_weight: Any = "balanced",
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        if window % resolution or window <= timedelta(0):
+            raise ValueError("window must be a positive multiple of resolution")
+        if timedelta(days=1) % resolution:
+            raise ValueError("resolution must divide a day")
+        self.window = window
+        self.resolution = resolution
+        self.min_coverage = min_coverage
+        self.exclude = exclude
+        self.max_segments = max_segments
+        self.pos_weight = pos_weight
+        self.output_schema: Dict[str, Any] = {
+            "label": "binary" if pos_weight is None else ("binary", {"pos_weight": pos_weight})
+        }
+        self.steps = window // resolution
+        step_hours = resolution / timedelta(hours=1)
+        self._times = [float(k * step_hours) for k in range(self.steps)]
+
+    def tables(self) -> List[str]:
+        """The same tables as :class:`DKAGlucoseWindowsOSF`, so caches are shared."""
+        return [DX_TABLE, BASEPOP_TABLE, DEXCOM_TABLE, GLOOKO_CGM_TABLE]
+
+    def __call__(self, patient: Any) -> List[Dict[str, Any]]:
+        """Builds one sample per usable segment.
+
+        Args:
+            patient: A :class:`~pyhealth.data.Patient`.
+
+        Returns:
+            Samples with ``patient_id``, ``record_id`` (patient and segment
+            start date), ``glucose`` and ``label``.
+        """
+        starts, means = binned_cgm(patient, self.resolution)
+        if not starts:
+            return []
+        label = dka_label(patient)
+        dkas = dka_times(patient)
+        starts_arr = np.array(starts, dtype=object)
+        first, last = starts[0], starts[-1]
+        t = datetime(first.year, first.month, first.day)
+        need = self.min_coverage * self.steps
+        segments = []
+        while t <= last:
+            end = t + self.window
+            near_dka = any(t - self.exclude <= d < end + self.exclude for d in dkas)
+            lo = np.searchsorted(starts_arr, t)
+            hi = np.searchsorted(starts_arr, end)
+            if not near_dka and hi - lo >= need:
+                segments.append((t, lo, hi))
+            t = end
+        if self.max_segments is not None and len(segments) > self.max_segments:
+            keep = np.linspace(0, len(segments) - 1, self.max_segments).round().astype(int)
+            segments = [segments[i] for i in sorted(set(keep))]
+        samples = []
+        for t, lo, hi in segments:
+            values = np.full((self.steps, 1), np.nan)
+            step = [(s - t) // self.resolution for s in starts[lo:hi]]
+            values[step, 0] = means[lo:hi]
+            samples.append({
+                "patient_id": patient.patient_id,
+                "record_id": f"{patient.patient_id}_{t:%Y%m%d}",
+                "glucose": {"time": list(self._times), "values": values},
+                "label": label,
+            })
+        return samples

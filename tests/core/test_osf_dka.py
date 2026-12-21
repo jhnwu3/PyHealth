@@ -608,3 +608,104 @@ class TestDKACohortWithDataset:
         assert stats["dka_patients_with_cgm"] == stats["cgm_dka_first_during_cgm"] == 2
         # Same count as DKAGlucoseWindowsOSF's positives on this data.
         assert stats["positive_windows_first_dka"] == 2 * 7
+
+
+def _real_patient(pid, dexcom=(), glooko=(), dx=()):
+    """A pyhealth Patient from (time, attrs) rows per table."""
+    import polars as pl
+
+    from pyhealth.data import Patient
+
+    rows = []
+    for table, items in (("dexcom_events", dexcom), ("glooko_cgm", glooko),
+                         ("ritm0187468_json3a_dx_hx_revised", dx)):
+        for time, attrs in items:
+            rows.append({"timestamp": time, "event_type": table,
+                         **{f"{table}/{k}": v for k, v in attrs.items()}})
+    columns = sorted({k for r in rows for k in r} - {"timestamp", "event_type"})
+    frame = pl.DataFrame(
+        [{"timestamp": r["timestamp"], "event_type": r["event_type"],
+          **{c: r.get(c) for c in columns}} for r in rows],
+        schema={"timestamp": pl.Datetime("ms"), "event_type": pl.String,
+                **{c: pl.String for c in columns}},
+    )
+    return Patient(patient_id=pid, data_source=frame)
+
+
+class TestGlucoseClassification:
+    """Segment classification by DKA history, on invented patients."""
+
+    def test_polars_binning_matches_event_path(self):
+        from datetime import timedelta
+
+        from pyhealth.tasks.dka_osf import binned_cgm
+
+        t0 = datetime(2024, 1, 1)
+        dexcom = [(t0 + timedelta(minutes=5 * k, seconds=k % 7),
+                   {"event_kind": "EGV", "glucose_mg_dl": str(100 + k % 50)}) for k in range(600)]
+        dexcom += [(t0 + timedelta(hours=3), {"event_kind": "EGV", "glucose_mg_dl": "Low"}),
+                   (t0 + timedelta(hours=4), {"event_kind": "EGV", "glucose_mg_dl": "High"}),
+                   (t0 + timedelta(hours=5), {"event_kind": "Insulin", "glucose_mg_dl": ""})]
+        glooko = [(t0 + timedelta(minutes=5 * k), {"cgm_glucose_value_mg_dl": str(100 + k % 50)})
+                  for k in range(0, 900, 3)]  # overlaps Dexcom: same minute and value count once
+        real = _real_patient("R1", dexcom, glooko)
+        fake = _Patient("R1", {
+            "dexcom_events": [_Event(t, **a) for t, a in dexcom],
+            "glooko_cgm": [_Event(t, **a) for t, a in glooko],
+        })
+        starts, means = binned_cgm(real)
+        fake_starts, fake_means = binned_cgm(fake)  # no DataFrame access: event path
+        assert starts == fake_starts and len(starts) == 75
+        np.testing.assert_allclose(means, fake_means)
+        assert binned_cgm(_real_patient("R2", dx=[(t0, {"current_icd10_list": "E11.9"})]))[0] == []
+
+    def test_segments_labels_and_exclusion(self):
+        from datetime import timedelta
+
+        from pyhealth.tasks import DKAGlucoseClassificationOSF
+
+        task = DKAGlucoseClassificationOSF(window=timedelta(days=7), exclude=timedelta(days=7))
+        glooko = [(t, {"cgm_glucose_value_mg_dl": str(v)}) for t, v in _hourly(datetime(2024, 1, 1), 40)]
+        dka = _real_patient("D1", glooko=glooko, dx=[
+            (datetime(2024, 1, 1), {"current_icd10_list": "E11.9"}),
+            (datetime(2024, 2, 5), {"current_icd10_list": "E10.10"})])
+        samples = task(dka)
+        starts = [s["record_id"].split("_")[1] for s in samples]
+        # Weekly segments from Jan 1; Jan 29 and Feb 5 fall within 7 days of the DKA.
+        assert starts == ["20240101", "20240108", "20240115", "20240122"]
+        assert all(s["label"] == 1 for s in samples)
+        assert samples[0]["glucose"]["values"].shape == (168, 1)
+        plain = _real_patient("N1", glooko=glooko, dx=[
+            (datetime(2024, 1, 1), {"current_icd10_list": "E11.9"})])
+        negatives = task(plain)
+        # Six segments: the last (Feb 5-11) has 5 of 7 days of readings.
+        assert len(negatives) == 6 and all(s["label"] == 0 for s in negatives)
+        capped = DKAGlucoseClassificationOSF(window=timedelta(days=7), max_segments=3)(plain)
+        assert [s["record_id"][-8:] for s in capped] == ["20240101", "20240115", "20240205"]
+        assert task.output_schema == {"label": ("binary", {"pos_weight": "balanced"})}
+        assert DKAGlucoseClassificationOSF(pos_weight=None).output_schema == {"label": "binary"}
+
+
+class TestGlucoseClassificationWithDataset:
+    def test_balanced_weight_and_rnn(self, glucose_root, tmp_path):
+        from datetime import timedelta
+
+        import torch
+
+        from pyhealth.datasets import SubjectSplit, get_dataloader
+        from pyhealth.models import RNN
+        from pyhealth.tasks import DKAGlucoseClassificationOSF
+
+        task = DKAGlucoseClassificationOSF(
+            window=timedelta(days=7), exclude=timedelta(days=7), model=RNN)
+        dataset = OSFDKADataset(root=str(glucose_root), tables=task.tables(), cache_dir=tmp_path)
+        train, test = dataset.set_task(task, split=SubjectSplit(GLUCOSE_SPLIT))
+        labels = [int(s["label"].item()) for s in train]
+        # G1: 4 positive segments; G3: 6 negative ones. Weight = 6 / 4.
+        assert labels.count(1) == 4 and labels.count(0) == 6
+        weight = train.output_processors["label"].weight
+        assert torch.allclose(weight, torch.tensor([1.5]))
+        model = RNN(dataset=train, embedding_dim=16, hidden_dim=16)
+        out = model(**next(iter(get_dataloader(train, batch_size=10, shuffle=False))))
+        out["loss"].backward()
+        assert torch.isfinite(out["loss"])
