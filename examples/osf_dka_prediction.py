@@ -300,6 +300,14 @@ def main() -> None:
                 sizes = sorted(per_patient.values())
                 print(f"  patients: {len(per_patient)}, samples per patient: "
                       f"median {sizes[len(sizes) // 2]}, max {sizes[-1]}")
+                positives = Counter(
+                    s["patient_id"] for s in part if int(s["label"].item()) == 1
+                )
+                if positives:
+                    counts = sorted(positives.values())
+                    print(f"  patients with positive windows: {len(positives)}, "
+                          f"positives per such patient: median {counts[len(counts) // 2]}, "
+                          f"min {counts[0]}, max {counts[-1]}")
         if not train or len({int(s["label"].item()) for s in train}) < 2:
             print("  warning: the training split doesn't have both labels")
     if not args.train or args.count_only:
