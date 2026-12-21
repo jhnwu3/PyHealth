@@ -74,6 +74,13 @@ class TestOSFDKAResults(unittest.TestCase):
             merged = collector.merge(path, columns, [{**rows[0], "run": "other"}], {"other"})
             self.assertEqual(len(merged), len(rows) + 1)
 
+    def test_plot(self):
+        _, history = collector.parse_log(LOG)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "run.png"
+            collector.plot_history(history, path)
+            self.assertGreater(path.stat().st_size, 1000)
+
 
 if __name__ == "__main__":
     unittest.main()

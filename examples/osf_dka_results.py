@@ -11,6 +11,7 @@ next to this repository, so results aren't committed by accident):
 - ``results.csv``: one row per run, model and set of inputs, with test metrics
   per segment and per patient.
 - ``history.csv``: training loss and validation metrics after each epoch.
+- ``plots/<run>.png``: those curves, one line per model (needs matplotlib).
 
 Run it again at any time, also while a model is training: a run that was
 collected before is replaced, and other runs are kept.
@@ -145,6 +146,35 @@ def merge(path: Path, columns: list, rows: list, runs: set) -> list:
     return merged
 
 
+def plot_history(rows: list, path: Path) -> None:
+    """Loss and validation ROC-AUC per epoch of one run, one line per model."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.2))
+    panels = [("train_loss", "Training loss"), ("val_loss", "Validation loss"),
+              ("val_roc_auc", "Validation ROC-AUC")]
+    models = list(dict.fromkeys(r["model"] for r in rows))
+    for ax, (column, title) in zip(axes, panels):
+        for model in models:
+            points = [(int(r["epoch"]), float(r[column])) for r in rows
+                      if r["model"] == model and r.get(column)]
+            if points:
+                ax.plot(*zip(*points), marker="o", markersize=3, label=model)
+        if column == "val_roc_auc":
+            ax.axhline(0.5, color="grey", linestyle="--", linewidth=1, label="chance")
+        ax.set(title=title, xlabel="epoch")
+        ax.grid(alpha=0.3)
+    axes[-1].legend(fontsize=8)
+    fig.suptitle(f"Run {rows[0]['run']}")
+    fig.tight_layout()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("logs", nargs="+", type=Path, help="Logs of osf_dka_prediction.py.")
@@ -172,13 +202,20 @@ def main() -> None:
     merge(args.out / "history.csv", HISTORY_COLUMNS,
           [h for steps in history.values() for h in steps], set(runs))
 
+    try:
+        for run, steps in history.items():
+            if steps:
+                plot_history(steps, args.out / "plots" / f"{run}.png")
+    except ImportError:
+        print("matplotlib isn't installed: no plots")
+
     columns = ["segment_roc_auc", "segment_pr_auc", "patient_roc_auc", "patient_pr_auc"]
     print(f"{'run':<17}{'model':<29}{'inputs':<20}{'epochs':>7}"
           + "".join(f"{c.replace('_', ' '):>17}" for c in columns) + "  status")
     for r in rows:
         print(f"{r['run']:<17}{r['model']:<29}{r['inputs']:<20}{r.get('epochs_done') or '-':>7}"
               + "".join(f"{r.get(c) or '-':>17}" for c in columns) + f"  {r['status']}")
-    print(f"Updated {len(runs)} run(s) in {args.out}: results.csv, history.csv")
+    print(f"Updated {len(runs)} run(s) in {args.out}: results.csv, history.csv, plots/")
 
 
 if __name__ == "__main__":
