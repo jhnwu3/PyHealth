@@ -16,6 +16,9 @@ channels:
 dependencies:
   - python=3.13
   - pip
+  # OpenMP runtime for xgboost (--model XGBoost); the script imports xgboost
+  # before torch so the two runtimes can share a process.
+  - llvm-openmp
   - pip:
-      - -e ..
+      - -e ..[xgboost]
       - pytest

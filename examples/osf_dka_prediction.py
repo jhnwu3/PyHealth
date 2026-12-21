@@ -57,6 +57,17 @@ Examples:
         python examples/osf_dka_prediction.py ... --task glucose-classification \\
             --train --model RNN --window-days 14 --exclude-days 14
 
+    Compare models on the same patient split: ``--model all`` (XGBoost,
+    LogisticRegression, RNN, Transformer, StageNet, StageAttentionNet) or a
+    list such as ``--model XGBoost RNN``. XGBoost and LogisticRegression read
+    window summaries (last, mean, min, max, share measured); the rest read
+    the hourly series. One model failing doesn't stop the others. A table of
+    test metrics ends the log and is saved as ``comparison_<run>.csv`` with
+    the checkpoints::
+
+        python examples/osf_dka_prediction.py ... --task glucose-classification \\
+            --train --model all --epochs 20
+
 Diagnostics: every stage (setup, dataset, task, model, train, evaluate) is
 timed with its peak memory. A failure prints the stage, error type, code
 location and a hint, and exits with the stage's code (see
@@ -65,13 +76,22 @@ data, goes only to ``--log-dir``.
 """
 
 import argparse
+import csv
 import os
 import sys
+import time
 from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
+
+# On macOS, xgboost and torch each bring an OpenMP runtime. Loading xgboost's
+# first lets the two share a process; loading torch's first crashes the fit.
+try:
+    import xgboost  # noqa: F401
+except Exception:  # noqa: BLE001 - optional; --model XGBoost reports it
+    pass
 
 sys.path.insert(0, str(Path(__file__).parent))
 from osf_dka_debug import RunDiagnostics  # noqa: E402
@@ -128,11 +148,17 @@ def parse_args() -> argparse.Namespace:
                         help="glucose-windows: days between prediction times.")
     parser.add_argument(
         "--model",
-        choices=["RNN", "StageNet", "Transformer", "RNN_V2", "LogisticRegression"],
-        default="RNN",
-        help="glucose-windows: the model; the task uses the view it reads.",
+        nargs="+",
+        choices=MODEL_CHOICES + ["all"],
+        default=["RNN"],
+        help="glucose tasks: one or more models, trained and tested in turn on the "
+             "same patient split, then compared. 'all' is "
+             f"{' '.join(ALL_MODELS)}. XGBoost and LogisticRegression read "
+             "window summaries (tabular view), the others the hourly series.",
     )
-    parser.add_argument("--train", action="store_true", help="Train and evaluate the model (an MLP, or --model for glucose-windows).")
+    parser.add_argument("--xgb-trees", type=int, default=1000,
+                        help="XGBoost: most trees (early stopping on validation PR-AUC).")
+    parser.add_argument("--train", action="store_true", help="Train and evaluate (an MLP, or --model for the glucose tasks).")
     parser.add_argument(
         "--count-only",
         action="store_true",
@@ -162,6 +188,17 @@ def parse_args() -> argparse.Namespace:
         help="Add daily CGM summaries from Dexcom and Glooko; keeps only patients with CGM.",
     )
     return parser.parse_args()
+
+
+MODEL_CHOICES = ["XGBoost", "LogisticRegression", "RNN", "Transformer", "StageNet",
+                 "StageAttentionNet", "RNN_V2"]
+ALL_MODELS = MODEL_CHOICES[:-1]
+# The task view each model reads, where it isn't the model's first accepted view.
+MODEL_VIEWS = {"XGBoost": "tabular", "LogisticRegression": "tabular"}
+
+
+def model_class(name: str, models):
+    return models.XGBoostModel if name == "XGBoost" else getattr(models, name)
 
 
 def pick_device(choice: str, torch) -> str:
@@ -226,7 +263,7 @@ def print_cohort(stats: dict) -> None:
     print(f"  positive windows, any DKA (upper bound): {s['positive_windows_any_dka']}")
 
 
-def print_patient_results(trainer, test, batch_size, get_dataloader) -> None:
+def print_patient_results(trainer, test, batch_size, get_dataloader) -> dict:
     """Patient-level test metrics: each patient's score is their mean segment score."""
     from pyhealth.metrics.binary import binary_metrics_fn
 
@@ -243,9 +280,60 @@ def print_patient_results(trainer, test, batch_size, get_dataloader) -> None:
     print(f"Test results per patient ({len(pids)} patients, {int(truth.sum())} with DKA):")
     if len(set(truth.tolist())) < 2:
         print("  skipped: the test patients don't have both labels")
-        return
-    for metric, value in binary_metrics_fn(truth, mean, metrics=["roc_auc", "pr_auc"]).items():
+        return {}
+    results = binary_metrics_fn(truth, mean, metrics=["roc_auc", "pr_auc"])
+    for metric, value in results.items():
         print(f"  {metric}: {value:.4f}")
+    return results
+
+
+def print_splits(train, val, test) -> None:
+    """Label counts, samples per patient and positive patients per split."""
+    for name, part in (("Train", train), ("Validation", val), ("Test", test)):
+        print_labels(name, part)
+        per_patient = Counter(s["patient_id"] for s in part)
+        if per_patient:
+            sizes = sorted(per_patient.values())
+            print(f"  patients: {len(per_patient)}, samples per patient: "
+                  f"median {sizes[len(sizes) // 2]}, max {sizes[-1]}")
+            positives = Counter(
+                s["patient_id"] for s in part if int(s["label"].item()) == 1
+            )
+            if positives:
+                counts = sorted(positives.values())
+                print(f"  patients with positive windows: {len(positives)}, "
+                      f"positives per such patient: median {counts[len(counts) // 2]}, "
+                      f"min {counts[0]}, max {counts[-1]}")
+    if not train or len({int(s["label"].item()) for s in train}) < 2:
+        print("  warning: the training split doesn't have both labels")
+    weight = getattr(train.output_processors.get("label"), "weight", None)
+    if weight is not None:
+        print(f"  positive weight in the loss (training negatives / positives): "
+              f"{float(weight.reshape(-1)[0]):.2f}")
+
+
+def print_comparison(rows: list, test, path) -> None:
+    """One line per model: test metrics per segment and per patient."""
+    positives = sum(int(s["label"].item()) for s in test)
+    patients = {s["patient_id"]: int(s["label"].item()) for s in test}
+    print("Model comparison (test split):")
+    print(f"  chance PR-AUC: {positives / max(len(test), 1):.4f} per segment, "
+          f"{sum(patients.values()) / max(len(patients), 1):.4f} per patient")
+    cols = ["segment roc_auc", "segment pr_auc", "patient roc_auc", "patient pr_auc"]
+    print(f"  {'model':<20}" + "".join(f"{c:>17}" for c in cols) + f"{'minutes':>9}")
+    for row in rows:
+        cells = "".join(
+            f"{row[c]:>17.4f}" if isinstance(row.get(c), float) else f"{'-':>17}" for c in cols
+        )
+        status = "" if row["status"] == "ok" else f"  ({row['status']})"
+        print(f"  {row['model']:<20}{cells}{row['minutes']:>9.1f}{status}")
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=["model", "status", "minutes"] + cols)
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"  saved: {path}")
 
 
 def main() -> None:
@@ -261,8 +349,7 @@ def main() -> None:
         import torch
 
         import pyhealth.models as models
-        from pyhealth.datasets import OSFDKADataset, PatientSplit, get_dataloader
-        from pyhealth.models import MLP
+        from pyhealth.datasets import OSFDKADataset, PatientSplit
         from pyhealth.tasks import (
             DKACohortOSF,
             DKAGlucoseClassificationOSF,
@@ -271,28 +358,49 @@ def main() -> None:
             DKASanityCheckOSF,
         )
         from pyhealth.tasks.dka_osf import summarize_cohort
-        from pyhealth.trainer import Trainer
 
         device = pick_device(args.device, torch)
         print(f"  device: {device}")
-        if args.task == "glucose-windows":
-            task = DKAGlucoseWindowsOSF(
-                window=timedelta(days=args.window_days),
-                horizon=timedelta(days=args.horizon_days),
-                stride=timedelta(days=args.stride_days),
-                model=getattr(models, args.model),
-            )
-            print(f"  task: {task.task_name}, view: {task.view}")
-        elif args.task == "glucose-classification":
-            task = DKAGlucoseClassificationOSF(
-                window=timedelta(days=args.window_days),
-                exclude=timedelta(days=args.exclude_days),
-                max_segments=args.max_segments,
-                pos_weight=None if args.no_pos_weight else "balanced",
-                model=getattr(models, args.model),
-            )
-            print(f"  task: {task.task_name}, view: {task.view}, "
-                  f"positive weighting: {task.pos_weight or 'off'}")
+        model_names = list(dict.fromkeys(
+            m for name in args.model for m in (ALL_MODELS if name == "all" else [name])
+        ))
+        glucose_task = args.task in ("glucose-windows", "glucose-classification")
+        if glucose_task and "XGBoost" in model_names:
+            # xgboost's OpenMP and torch's own copy deadlock once both have run
+            # parallel loops. Torch on one CPU thread never starts one; the
+            # neural models train on the GPU, so this costs little.
+            torch.set_num_threads(1)
+            print("  torch CPU threads: 1 (XGBoost shares the process)")
+        # One task per view: models that read the same view share its samples.
+        tasks, view_of = {}, {}
+        for name in model_names if glucose_task else []:
+            if name == "XGBoost":
+                import xgboost  # noqa: F401 - fail here, not after hours of task building
+            pick = ({"view": MODEL_VIEWS[name]} if name in MODEL_VIEWS
+                    else {"model": model_class(name, models)})
+            if args.task == "glucose-windows":
+                candidate = DKAGlucoseWindowsOSF(
+                    window=timedelta(days=args.window_days),
+                    horizon=timedelta(days=args.horizon_days),
+                    stride=timedelta(days=args.stride_days),
+                    **pick,
+                )
+            else:
+                candidate = DKAGlucoseClassificationOSF(
+                    window=timedelta(days=args.window_days),
+                    exclude=timedelta(days=args.exclude_days),
+                    max_segments=args.max_segments,
+                    pos_weight=None if args.no_pos_weight else "balanced",
+                    **pick,
+                )
+            tasks.setdefault(candidate.view, candidate)
+            view_of[name] = candidate.view
+        if glucose_task:
+            task = next(iter(tasks.values()))
+            print(f"  task: {task.task_name}, positive weighting: "
+                  f"{getattr(task, 'pos_weight', None) or 'off'}")
+            for view in tasks:
+                print(f"  view {view}: {', '.join(m for m in model_names if view_of[m] == view)}")
         elif args.task == "cohort":
             task = DKACohortOSF(
                 window=timedelta(days=args.window_days),
@@ -338,86 +446,149 @@ def main() -> None:
             print_cohort(summarize_cohort(dataset.set_task(task)))
             return
         # Processors are fitted on the training patients only. Splitting by
-        # patient keeps one patient's overlapping windows in a single split.
-        train, val, test = dataset.set_task(
-            task, split=PatientSplit(ratios=(0.8, 0.1, 0.1), seed=args.seed)
-        )
-        for name, part in (("Train", train), ("Validation", val), ("Test", test)):
-            print_labels(name, part)
-            per_patient = Counter(s["patient_id"] for s in part)
-            if per_patient:
-                sizes = sorted(per_patient.values())
-                print(f"  patients: {len(per_patient)}, samples per patient: "
-                      f"median {sizes[len(sizes) // 2]}, max {sizes[-1]}")
-                positives = Counter(
-                    s["patient_id"] for s in part if int(s["label"].item()) == 1
-                )
-                if positives:
-                    counts = sorted(positives.values())
-                    print(f"  patients with positive windows: {len(positives)}, "
-                          f"positives per such patient: median {counts[len(counts) // 2]}, "
-                          f"min {counts[0]}, max {counts[-1]}")
-        if not train or len({int(s["label"].item()) for s in train}) < 2:
-            print("  warning: the training split doesn't have both labels")
-        weight = getattr(train.output_processors.get("label"), "weight", None)
-        if weight is not None:
-            print(f"  positive weight in the loss (training negatives / positives): "
-                  f"{float(weight.reshape(-1)[0]):.2f}")
+        # patient keeps one patient's overlapping windows in a single split;
+        # the same seed gives every view the same patients.
+        splits = {}
+        for view, view_task in (tasks.items() if glucose_task else [(None, task)]):
+            splits[view] = dataset.set_task(
+                view_task, split=PatientSplit(ratios=(0.8, 0.1, 0.1), seed=args.seed)
+            )
+            if len(splits) == 1:
+                print_splits(*splits[view])
+            else:
+                first = next(iter(splits.values()))
+                same = all(len(a) == len(b) for a, b in zip(first, splits[view]))
+                print(f"  view {view}: {' / '.join(str(len(x)) for x in splits[view])} "
+                      f"train / validation / test samples"
+                      f"{'' if same else ' - WARNING: differs from the first view'}")
     if not args.train or args.count_only:
         print("Done (no training).")
         return
 
+    # Checkpoints and training logs are trained on patient data: keep them
+    # with it, not in ./output of the working directory.
+    output_dir = args.output_dir or (str(Path(args.log_dir) / "runs") if args.log_dir else None)
+    if not glucose_task:
+        model_names, view_of = ["MLP"], {"MLP": None}
+    rows = []
+    for name in model_names:
+        print("-" * 70)
+        print(f"Model {name}")
+        start = time.monotonic()
+        try:
+            row = train_and_test(name, splits[view_of[name]], args, device, output_dir,
+                                 diag, glucose_task)
+        except SystemExit:
+            if len(model_names) == 1:
+                raise
+            print(f"  {name} failed; going on with the next model")
+            row = {"status": "failed"}
+        row.update(model=name, minutes=(time.monotonic() - start) / 60)
+        rows.append(row)
+    if len(rows) > 1:
+        print("=" * 70)
+        test = splits[view_of[model_names[0]]][2]
+        path = Path(output_dir) / f"comparison_{diag.run_id}.csv" if output_dir else None
+        print_comparison(rows, test, path)
+
+
+def train_and_test(name, split, args, device, output_dir, diag, glucose_task) -> dict:
+    """Builds, trains and tests one model; returns its test metrics."""
+    import torch
+
+    import pyhealth.models as models
+    from pyhealth.datasets import get_dataloader
+    from pyhealth.trainer import Trainer
+
+    train, val, test = split
+    trees = name == "XGBoost"
+    torch.manual_seed(args.seed)
+
     with diag.stage("model"):
-        if args.task not in ("glucose-windows", "glucose-classification"):
-            model = MLP(dataset=train)
-        elif args.model == "RNN_V2":
+        if not glucose_task:
+            model = models.MLP(dataset=train)
+        elif trees:
+            model = models.XGBoostModel(
+                train,
+                n_estimators=args.xgb_trees,
+                max_depth=4,
+                learning_rate=0.05,
+                subsample=0.8,
+                colsample_bytree=0.8,
+                early_stopping_rounds=50,
+                eval_metric="aucpr",
+                scale_pos_weight=None if args.no_pos_weight else "balanced",
+                random_state=args.seed,
+            )
+        elif name == "RNN_V2":
             model = models.RNN_V2(dataset=train, embedding_dim={"glucose": [{"values": 128}]})
         else:
-            model = getattr(models, args.model)(dataset=train)
-        n_params = sum(p.numel() for p in model.parameters())
-        print(f"  model: {type(model).__name__}, {n_params:,} parameters")
-        # One batch forward first: shape and device errors show up here, fast.
-        batch = next(iter(get_dataloader(train, batch_size=min(args.batch_size, 32), shuffle=False)))
-        model.to(device)
-        with torch.no_grad():
-            out = model(**batch)
-        print(f"  smoke batch ok: loss {float(out['loss']):.4f}")
+            model = model_class(name, models)(dataset=train)
+        if trees:
+            print(f"  model: XGBoostModel, up to {args.xgb_trees} trees, "
+                  f"positive weighting: {'off' if args.no_pos_weight else 'balanced'}")
+        else:
+            n_params = sum(p.numel() for p in model.parameters())
+            print(f"  model: {type(model).__name__}, {n_params:,} parameters")
+            # One batch forward first: shape and device errors show up here, fast.
+            batch = next(iter(get_dataloader(train, batch_size=min(args.batch_size, 32),
+                                             shuffle=False)))
+            model.to(device)
+            with torch.no_grad():
+                out = model(**batch)
+            print(f"  smoke batch ok: loss {float(out['loss']):.4f}")
 
     with diag.stage("train"):
-        # Checkpoints and the training log are trained on patient data: keep
-        # them with it, not in ./output of the working directory.
-        output_dir = args.output_dir or (
-            str(Path(args.log_dir) / "runs") if args.log_dir else None
-        )
         trainer = Trainer(
             model=model,
-            device=device,
+            # The trees fit on the CPU; Trainer only runs their predictions.
+            device="cpu" if trees else device,
             output_path=output_dir,
+            exp_name=f"{diag.run_id}_{name}",
             metrics=["pr_auc", "roc_auc", "accuracy", "f1"],
         )
-        trainer.train(
-            train_dataloader=get_dataloader(train, batch_size=args.batch_size, shuffle=True),
-            val_dataloader=get_dataloader(val, batch_size=args.batch_size, shuffle=False),
-            epochs=args.epochs,
-            monitor="roc_auc",
-            optimizer_params={"lr": args.lr},
-        )
+        if trees:
+            model.fit(
+                get_dataloader(train, batch_size=args.batch_size, shuffle=False),
+                val_data=get_dataloader(val, batch_size=args.batch_size, shuffle=False),
+            )
+            best = getattr(model.estimators_[0], "best_iteration", None)
+            print(f"  trees used (best on validation): "
+                  f"{'all' if best is None else best + 1}")
+            if trainer.exp_path:
+                trainer.save_ckpt(str(Path(trainer.exp_path) / "best.ckpt"))
+        else:
+            trainer.train(
+                train_dataloader=get_dataloader(train, batch_size=args.batch_size, shuffle=True),
+                val_dataloader=get_dataloader(val, batch_size=args.batch_size, shuffle=False),
+                epochs=args.epochs,
+                monitor="roc_auc",
+                optimizer_params={"lr": args.lr},
+            )
         if trainer.exp_path:
             print(f"  checkpoints and training log: {trainer.exp_path}")
         if device.startswith("cuda"):
             print(f"  peak GPU memory: {torch.cuda.max_memory_allocated() / 1e9:.1f} GB")
-        elif device == "mps":
+        elif device == "mps" and not trees:
             print(f"  Apple GPU memory in use: {torch.mps.driver_allocated_memory() / 1e9:.1f} GB")
 
     with diag.stage("evaluate"):
         results = trainer.evaluate(
             get_dataloader(test, batch_size=args.batch_size, shuffle=False)
         )
-        print("Test results:")
+        print(f"Test results ({name}):")
         for metric, value in results.items():
             print(f"  {metric}: {value:.4f}")
+        row = {"status": "ok",
+               "segment roc_auc": float(results.get("roc_auc", float("nan"))),
+               "segment pr_auc": float(results.get("pr_auc", float("nan")))}
         if args.task == "glucose-classification":
-            print_patient_results(trainer, test, args.batch_size, get_dataloader)
+            per_patient = print_patient_results(trainer, test, args.batch_size, get_dataloader)
+            for metric, value in per_patient.items():
+                row[f"patient {metric}"] = float(value)
+    if device == "mps":
+        torch.mps.empty_cache()
+    return row
 
 
 if __name__ == "__main__":
