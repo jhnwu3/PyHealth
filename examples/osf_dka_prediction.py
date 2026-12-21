@@ -83,6 +83,11 @@ Examples:
         python examples/osf_dka_prediction.py ... --task glucose-classification \\
             --train --model all --epochs 20
 
+    Compile the metrics of several runs, without copying anything else from
+    their logs::
+
+        python examples/osf_dka_results.py <log-dir>/*.log
+
 Diagnostics: every stage (setup, dataset, task, model, train, evaluate) is
 timed with its peak memory. A failure prints the stage, error type, code
 location and a hint, and exits with the stage's code (see
@@ -512,6 +517,11 @@ def main() -> None:
 
         device = pick_device(args.device, torch)
         print(f"  device: {device}")
+        # Read back by osf_dka_results.py, which compiles runs.
+        print(f"  settings: task={args.task} window_days={args.window_days} "
+              f"exclude_days={args.exclude_days} max_segments={args.max_segments} "
+              f"seed={args.seed} modality_dropout={args.modality_dropout} "
+              f"fields={'+'.join(args.fields)}")
         model_names = list(dict.fromkeys(
             m for name in args.model or (
                 ["MultimodalStageAttentionNet"] if args.task == "multimodal" else ["RNN"])
