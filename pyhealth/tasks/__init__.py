@@ -129,6 +129,7 @@ from .dka_osf import (
     DKASanityCheckOSF as DKASanityCheckOSF,
 )
 from .dka_osf_oracle import DKAOracleOSF as DKAOracleOSF
+from .dka_osf_forecast import DKAForecastOSF as DKAForecastOSF
 from .dka_osf_features import (
     DKAFeatureAuditOSF as DKAFeatureAuditOSF,
     DKAMultimodalClassificationOSF as DKAMultimodalClassificationOSF,
