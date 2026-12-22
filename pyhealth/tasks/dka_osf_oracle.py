@@ -161,6 +161,24 @@ def token_stream(token: str) -> str:
     return "pump"
 
 
+#: Words that mark an insulin order: the word itself, generic and brand
+#: names (orders are often written by brand, such as "LANTUS SOLOSTAR").
+INSULIN_NAMES = frozenset({
+    "insulin", "glargine", "detemir", "degludec", "lispro", "aspart", "glulisine",
+    "lantus", "basaglar", "semglee", "toujeo", "rezvoglar", "levemir", "tresiba",
+    "humalog", "admelog", "lyumjev", "novolog", "fiasp", "apidra", "humulin",
+    "novolin", "afrezza", "myxredlin",
+})
+#: SGLT2 inhibitor brand names (generic names end in "gliflozin").
+SGLT2_NAMES = frozenset({
+    "jardiance", "farxiga", "invokana", "steglatro", "synjardy", "xigduo", "glyxambi",
+    "trijardy", "qtern", "segluromet", "steglujan", "invokamet", "inpefa", "brenzavvy",
+})
+#: Name stems of systemic glucocorticoids.
+STEROID_STEMS = ("prednis", "dexamethas", "hydrocortis", "methylpred", "betamethas",
+                 "triamcinol")
+
+
 def med_tokens(name: Any) -> List[str]:
     """Tokens for one medication order: its first two words and drug classes."""
     text = str(name or "").lower()
@@ -168,13 +186,14 @@ def med_tokens(name: Any) -> List[str]:
     if not words:
         return []
     tokens = ["med:" + "_".join(words[:2])]
-    if "gliflozin" in text:
+    found = set(words)
+    if "gliflozin" in text or found & SGLT2_NAMES:
         tokens.append("med_class:sglt2")
-    if "insulin" in text:
+    if found & INSULIN_NAMES:
         tokens.append("med_class:insulin")
     if "glutide" in text or "exenatide" in text:
         tokens.append("med_class:glp1")
-    if any(s in text for s in ("prednis", "dexamethas", "hydrocortis", "methylpred")):
+    if any(s in text for s in STEROID_STEMS):
         tokens.append("med_class:steroid")
     return tokens
 
@@ -233,6 +252,9 @@ class DKAOracleOSF(BaseTask):
         self.leak_tier = leak_tier
         self.episode = timedelta(days=episode_days)
         self.max_tokens = max_tokens
+        # Part of the set_task cache key: raise it when the task's output
+        # changes, so cached samples from older code are not reused.
+        self.version = 2
         self.input_schema: Dict[str, Any] = {s: "sequence" for s in self.stream_names}
         self.output_schema: Dict[str, Any] = {"label": "binary"}
         super().__init__()

@@ -81,6 +81,12 @@ def test_helpers():
     assert band(7.5, (6, 7, 8)) == "7-8"
     assert band(5, (6, 7)) == "<6" and band(9, (6, 7)) == ">=7"
     assert "med_class:sglt2" in med_tokens("Empagliflozin 10 MG tablet")
+    assert "med_class:sglt2" in med_tokens("JARDIANCE 25 MG PO TABS")
+    for name in ("LANTUS SOLOSTAR 100 UNIT/ML", "Basaglar KwikPen", "HUMALOG 100 UNIT/ML",
+                 "insulin glargine-yfgn", "TRESIBA FLEXTOUCH"):
+        assert "med_class:insulin" in med_tokens(name), name
+    assert "med_class:insulin" not in med_tokens("sertraline 50 mg")
+    assert "med_class:steroid" in med_tokens("triamcinolone acetonide 40 mg/mL")
     assert med_tokens("INSULIN LISPRO 100")[0] == "med:insulin_lispro"
 
 

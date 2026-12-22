@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
+from pyhealth.tasks.dka_osf_forecast import CHANNEL_NAMES
+
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 DX = "ritm0187468_json3a_dx_hx_revised"
 BASE = "ritm0187468_json7_basepop_with_race_eth"
@@ -70,7 +72,7 @@ def test_labels_follow_up_and_recovery():
     dka = (START + timedelta(days=400)).date()
     assert samples and {s["label"] for s in samples} == {0, 1}
     for s in samples:
-        assert np.asarray(s["series"]).shape == (90, 24)
+        assert np.asarray(s["series"]).shape == (90, len(CHANNEL_NAMES))
         if s["label"]:
             assert 0 < s["lead_days"] <= 90
     # No landmark in the 30 days after the DKA, and negatives need 90 days ahead.
@@ -389,3 +391,47 @@ def test_set_task_with_workers_and_patient_split(tmp_path):
     f = _load_script()
     counts, cover = f.data_check([r for part in parts for r in f.meta(part)])
     assert {r["channel"] for r in cover} == set(CHANNEL_NAMES)
+
+
+def test_visit_kinds_and_insulin_by_brand():
+    """Urgent care, a hospital visit with no admission, a brand-name insulin."""
+    t0 = START + timedelta(days=100)
+    rows = _record()
+    rows += [(BASE, t0, {"pat_enc_csn_id": "u1", "enctype": "Urgent Care Visit"}),
+             (BASE, t0 + timedelta(days=5), {"pat_enc_csn_id": "h1",
+                                             "enctype": "Hospital Encounter"}),
+             ("ritm0187468_json5a_meds_revised", t0 + timedelta(days=6),
+              {"pat_enc_csn_id": "u1", "name": "LANTUS SOLOSTAR 100 UNIT/ML SOPN"})]
+    task = _task()
+    days = task.daily(_patient("P1", rows), [START + timedelta(days=400)])
+    assert days[t0.date()]["urgent_care"] == 1.0
+    assert days[(t0 + timedelta(days=5)).date()]["hospital_no_admission"] == 1.0
+    assert days[(t0 + timedelta(days=6)).date()]["med_insulin"] == 1.0
+    dka = days[(START + timedelta(days=400)).date()]
+    assert dka.get("inpatient") == 1.0 and "hospital_no_admission" not in dka
+
+
+def test_task_version_is_part_of_the_cache_key():
+    assert "version" in vars(_task()) and _task().version >= 2
+
+
+def test_stage_models_history_and_chefer(tmp_path):
+    f = _load_script()
+    args = f.parse_args(["--root", "x", "--cache-dir", "x", "--models", "stagenet", "stageattn",
+                         "--arms", "all", "--seeds", "1", "--epochs", "2", "--device", "cpu"])
+    rows = f.run(_fake_splits(_fake_samples()), args, tmp_path, str(tmp_path / "ckpt"), "t",
+                 _Diag())
+    assert {r["model"] for r in rows} == {"coin_flips", "stagenet", "stageattn"}
+    with (tmp_path / "training_history.csv").open() as fh:
+        hist = list(csv.DictReader(fh))
+    assert {h["model"] for h in hist} == {"stagenet", "stageattn"}
+    assert all(h["train_loss"] and h["val_roc_auc"] for h in hist)
+    # Chefer for the attention model only; shares of each sample sum to 1.
+    with (tmp_path / "chefer_channels.csv").open() as fh:
+        ch = list(csv.DictReader(fh))
+    assert {c["model"] for c in ch} == {"stageattn"}
+    assert len(ch) == 2 * len(CHANNEL_NAMES)
+    assert abs(sum(float(c["mean_share"]) for c in ch) - 1.0) < 1e-3
+    with (tmp_path / "chefer_days.csv").open() as fh:
+        days = list(csv.DictReader(fh))
+    assert {int(d["days_before_landmark"]) for d in days} == set(range(1, len(days) + 1))

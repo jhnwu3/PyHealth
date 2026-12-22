@@ -14,10 +14,11 @@ only redo the split and the z-scoring, which is fitted on the training
 patients only.
 
 Models: L1 logistic regression and XGBoost on window summaries of each
-channel (the task's ``summary`` field), and a small PyHealth RNN (16 units)
-on the processed daily series. Channel arms show where the signal is; the
-RNN sees an arm's channels only, the others (values and missing indicators)
-being zeroed:
+channel (the task's ``summary`` field), and three small PyHealth models on
+the processed daily series: RNN (16 units), StageNet and StageAttentionNet
+(16-dim, 2 levels). Channel arms show where the signal is; the sequence
+models see an arm's channels only, the others (values and missing
+indicators) being zeroed:
 
 - ``all``: every channel.
 - ``ehr``: labs, visits, medications, diagnoses and DKA history.
@@ -30,20 +31,28 @@ patients (landmarks of one patient move together), next to coin flips on the sam
 with CGM in the last 14 days, and landmarks before any DKA (first-episode
 forecasting).
 
-Everything written is aggregate: counts under 11 are hidden, and nothing
-names a patient or a date. Run it on the protected machine::
+Outputs: ``summary.csv`` and ``summary_by_arm.csv`` (scores),
+``training_history.csv`` (per-epoch training loss and validation loss and
+AUCs of the sequence models), and, for StageAttentionNet only,
+``chefer_channels.csv`` and ``chefer_days.csv``: Chefer relevance as each
+test sample's share per channel (value and missing flag) and per day
+before the landmark, averaged.
+
+Everything written is aggregate: counts under 11 are hidden, means need 11
+or more samples, and nothing names a patient or a date. Run it on the protected machine::
 
     python examples/osf_dka_forecast.py --root $PHI/raw/osf_csv \\
         --cache-dir $PHI/cache --derived-dir $PHI/derived \\
         --log-dir $PHI/logs --num-workers 6 --count-only
 
 Drop ``--count-only`` to train and score. ``--rebuild`` redoes the dataset
-preparation; to rerun the task after changing it, use a new ``--cache-dir``
-or clear the task cache.
+preparation. Cached task samples are keyed by the task's settings and
+its ``version``, which is raised whenever the task's output changes.
 """
 
 import argparse
 import csv
+import logging
 import sys
 import warnings
 from pathlib import Path
@@ -63,7 +72,11 @@ from osf_dka_debug import RunDiagnostics  # noqa: E402
 
 MIN_PATIENTS = 11
 DEFAULT_OUT = Path(__file__).resolve().parents[2] / "dka_results" / "forecast"
-MODELS = ("logreg", "xgboost", "rnn")
+MODELS = ("logreg", "xgboost", "rnn", "stagenet", "stageattn")
+#: Models trained on the daily series with PyHealth's Trainer.
+DEEP = ("rnn", "stagenet", "stageattn")
+#: Models attributed with Chefer relevance (attention models only).
+ATTRIBUTED = ("stageattn",)
 ARMS = ("all", "ehr", "device", "history")
 
 
@@ -317,10 +330,105 @@ class KeepChannels:
             yield batch
 
 
-def rnn(train, val, test, test_rows, cols, args, device, out_dir, run_id):
-    """A PyHealth RNN on the split SampleDatasets, the arm's channels only."""
+class EpochLog(logging.Handler):
+    """Collects the Trainer's per-epoch training loss and validation scores.
+
+    Only aggregate numbers (mean loss, AUCs) are kept; they are written to
+    ``training_history.csv`` so a run shows whether the loss went down.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.INFO)
+        self.rows: list = []
+        self._phase = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = record.getMessage()
+        if msg.startswith("--- Train epoch-"):
+            self.rows.append({"epoch": int(msg.split("epoch-")[1].split(",")[0])})
+            self._phase = "train"
+        elif msg.startswith("--- Eval epoch-"):
+            self._phase = "val"
+        elif self.rows and ": " in msg and self._phase:
+            key, _, value = msg.partition(": ")
+            if key in ("loss", "roc_auc", "pr_auc"):
+                try:
+                    self.rows[-1][f"{self._phase}_{key}"] = round(float(value), 4)
+                except ValueError:
+                    pass
+
+
+def build_deep(name: str, train):
+    """A small PyHealth model of kind ``name`` for the daily series."""
+    from pyhealth.models import RNN, StageAttentionNet, StageNet
+
+    if name == "rnn":
+        return RNN(dataset=train, embedding_dim=16, hidden_dim=16, dropout=0.3)
+    if name == "stagenet":
+        return StageNet(dataset=train, embedding_dim=16, chunk_size=16, levels=2, dropout=0.3)
+    if name == "stageattn":
+        return StageAttentionNet(dataset=train, embedding_dim=16, chunk_size=16, levels=2,
+                                 dropout=0.3)
+    raise ValueError(f"unknown model {name}")
+
+
+def chefer_shares(model, loader) -> np.ndarray:
+    """Chefer relevance of an attention model, as each sample's shares.
+
+    Returns ``samples x days x columns`` relevance, each sample scaled to sum
+    to 1 (absolute values), in loader order. Only attention models
+    (StageAttentionNet) are attributed: Chefer relevance follows attention.
+    """
+    from pyhealth.interpret.methods import CheferRelevance
+
+    model.eval()
+    chefer = CheferRelevance(model)
+    out = []
+    for batch in loader:
+        rel = chefer.attribute(**batch)["series"].detach().abs().cpu().numpy()
+        total = rel.sum(axis=(1, 2), keepdims=True)
+        out.append(rel / np.where(total > 0, total, 1.0))
+    return np.concatenate(out) if out else np.zeros((0, 0, 0))
+
+
+def attribution_rows(shares: np.ndarray, labels, cols) -> tuple:
+    """Mean relevance share per channel (value and missing flag) and per day.
+
+    Means are over all test samples and over positive ones; a mean over fewer
+    than ``MIN_PATIENTS`` samples is left blank. Channels outside the arm
+    (``cols``) are zeroed in the input and are left out.
+    """
+    from pyhealth.tasks.dka_osf_forecast import CHANNELS
+
+    y = np.asarray(labels).astype(bool)
+    n = len(CHANNELS)
+
+    def mean(values, mask):
+        return round(float(values[mask].mean()), 4) if mask.sum() >= MIN_PATIENTS else ""
+
+    by_col = shares.sum(axis=1)  # samples x columns
+    channels = []
+    for j in cols:
+        name, group, _ = CHANNELS[j]
+        for part, k in (("value", j), ("missing_flag", n + j)):
+            channels.append({"channel": name, "group": group, "part": part,
+                             "mean_share": mean(by_col[:, k], np.ones_like(y)),
+                             "mean_share_positive": mean(by_col[:, k], y)})
+    by_day = shares.sum(axis=2)  # samples x days, oldest first
+    days = by_day.shape[1]
+    timeline = [{"days_before_landmark": days - t,
+                 "mean_share": mean(by_day[:, t], np.ones_like(y)),
+                 "mean_share_positive": mean(by_day[:, t], y)} for t in range(days)]
+    return channels, timeline
+
+
+def deep(name, train, val, test, test_rows, cols, args, device, out_dir, run_id):
+    """Train model ``name`` on the split SampleDatasets, the arm's channels only.
+
+    Returns the test probabilities (in ``test_rows`` order) and the per-epoch
+    history (training loss, validation loss and AUCs).
+    """
     from pyhealth.datasets import get_dataloader
-    from pyhealth.models import RNN
     from pyhealth.tasks.dka_osf_forecast import CHANNELS
     from pyhealth.trainer import Trainer
 
@@ -333,18 +441,28 @@ def rnn(train, val, test, test_rows, cols, args, device, out_dir, run_id):
         return KeepChannels(get_dataloader(ds, batch_size=args.batch_size, shuffle=shuffle),
                             cols, n)
 
-    model = RNN(dataset=train, embedding_dim=16, hidden_dim=16, dropout=0.3)
+    model = build_deep(name, train)
     trainer = Trainer(model=model, device=device, output_path=out_dir, exp_name=run_id,
                       metrics=["roc_auc", "pr_auc"])
-    trainer.train(train_dataloader=loader(train, True), val_dataloader=loader(val, False),
-                  epochs=args.epochs, monitor="roc_auc", optimizer_params={"lr": args.lr},
-                  patience=args.patience)
+    history = EpochLog()
+    log = logging.getLogger("pyhealth.trainer")
+    log.addHandler(history)
+    try:
+        trainer.train(train_dataloader=loader(train, True), val_dataloader=loader(val, False),
+                      epochs=args.epochs, monitor="roc_auc",
+                      optimizer_params={"lr": args.lr}, patience=args.patience)
+    finally:
+        log.removeHandler(history)
     # Score in test order: the loader keeps sample order when not shuffled.
     y_true, prob, _, pids = trainer.inference(loader(test, False), return_patient_ids=True)
     if (not np.array_equal(np.asarray(y_true).reshape(-1), [s["label"] for s in test_rows])
             or list(pids) != [s["patient_id"] for s in test_rows]):
-        raise RuntimeError("RNN test predictions came back in a different order")
-    return np.asarray(prob).reshape(-1)
+        raise RuntimeError(f"{name} test predictions came back in a different order")
+    attribution = None
+    if name in ATTRIBUTED:
+        shares = chefer_shares(model, loader(test, False))
+        attribution = attribution_rows(shares, [s["label"] for s in test_rows], cols)
+    return np.asarray(prob).reshape(-1), history.rows, attribution
 
 
 def write(path: Path, rows: list) -> None:
@@ -366,9 +484,9 @@ def run(splits, args, out_root, ckpt_dir, run_id, diag) -> list:
     ``splits(seed)`` returns the ``(train, val, test)`` SampleDatasets (see
     :func:`make_splits`).
     """
-    results = []
+    results, history, chefer_channels, chefer_days = [], [], [], []
     device = args.device
-    if "rnn" in args.models and device == "auto":
+    if any(m in DEEP for m in args.models) and device == "auto":
         import torch
 
         device = "cuda:0" if torch.cuda.is_available() else (
@@ -399,9 +517,19 @@ def run(splits, args, out_root, ckpt_dir, run_id, diag) -> list:
             cols = arm_columns(arm)
             for name in args.models:
                 with diag.stage(f"seed {seed} {arm} {name}"):
-                    if name == "rnn":
-                        prob = rnn(train, val, test, rows["test"], cols, args, device,
-                                   ckpt_dir, f"{run_id}_s{seed}_{arm}_rnn")
+                    if name in DEEP:
+                        prob, epochs, attribution = deep(
+                            name, train, val, test, rows["test"], cols, args, device,
+                            ckpt_dir, f"{run_id}_s{seed}_{arm}_{name}")
+                        tag = {"seed": seed, "arm": arm, "model": name}
+                        history.extend({**tag, **e} for e in epochs)
+                        if attribution is not None:
+                            chefer_channels.extend({**tag, **r} for r in attribution[0])
+                            chefer_days.extend({**tag, **r} for r in attribution[1])
+                        if out_root is not None:
+                            write(out_root / "training_history.csv", history)
+                            write(out_root / "chefer_channels.csv", chefer_channels)
+                            write(out_root / "chefer_days.csv", chefer_days)
                     else:
                         prob = tabular(name, rows["train"], rows["val"], rows["test"],
                                        cols, seed)

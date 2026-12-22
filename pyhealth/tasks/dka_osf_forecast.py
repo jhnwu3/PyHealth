@@ -68,7 +68,8 @@ CHANNELS: Tuple[Tuple[str, str, float], ...] = (
     ("ph_min", "labs", np.nan),
     ("visits", "visits", 0.0),
     ("inpatient", "visits", 0.0),
-    ("emergency", "visits", 0.0),
+    ("urgent_care", "visits", 0.0),
+    ("hospital_no_admission", "visits", 0.0),
     ("med_orders", "meds", 0.0),
     ("med_insulin", "meds", 0.0),
     ("med_steroid", "meds", 0.0),
@@ -221,6 +222,9 @@ class DKAForecastOSF(BaseTask):
         self.min_history = timedelta(days=min_history_days)
         self.max_negatives = max_negatives
         self.seed = seed
+        # Part of the set_task cache key: raise it when the task's output
+        # changes, so cached samples from older code are not reused.
+        self.version = 2
 
     @staticmethod
     def tables() -> List[str]:
@@ -277,11 +281,17 @@ class DKAForecastOSF(BaseTask):
             seen.add(key)
             day = _day(t)
             d.add(day, "visits")
-            if word(getattr(e, "hosp_admsn_time", None)):
+            admitted = bool(word(getattr(e, "hosp_admsn_time", None)))
+            if admitted:
                 d.set(day, "inpatient", 1.0)
             kind = word(getattr(e, "enctype", None)) or ""
-            if "emerg" in kind or kind in ("ed", "er"):
-                d.set(day, "emergency", 1.0)
+            # The extract has no emergency encounter type: urgent care has its
+            # own type, and a hospital encounter with no admission time is the
+            # closest stand-in for an emergency department visit.
+            if "urgent" in kind or "emerg" in kind:
+                d.set(day, "urgent_care", 1.0)
+            if "hospital" in kind and not admitted:
+                d.set(day, "hospital_no_admission", 1.0)
 
         for e in patient.get_events(event_type=MEDS_TABLE):
             csn = str(getattr(e, "pat_enc_csn_id", "") or "").strip()
