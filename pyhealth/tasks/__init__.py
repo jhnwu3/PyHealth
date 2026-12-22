@@ -128,6 +128,7 @@ from .dka_osf import (
     DKAPredictionOSF as DKAPredictionOSF,
     DKASanityCheckOSF as DKASanityCheckOSF,
 )
+from .dka_osf_oracle import DKAOracleOSF as DKAOracleOSF
 from .dka_osf_features import (
     DKAFeatureAuditOSF as DKAFeatureAuditOSF,
     DKAMultimodalClassificationOSF as DKAMultimodalClassificationOSF,
