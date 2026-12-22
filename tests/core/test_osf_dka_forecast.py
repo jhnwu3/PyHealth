@@ -1,5 +1,6 @@
 """Tests for DKAForecastOSF and examples/osf_dka_forecast.py, on invented data."""
 
+import csv
 import subprocess
 import sys
 from datetime import datetime, timedelta
@@ -261,6 +262,13 @@ def test_run_end_to_end(tmp_path):
     assert got[("all", "logreg")]["roc_auc"] > 0.9  # the planted CGM signal
     assert got[("history", "logreg")]["roc_auc"] < 0.8  # no CGM in this arm
     assert f.by_arm(rows)[0]["seeds"] == 1
+    # main() writes these rows; the coin-flip row has fewer columns than the rest.
+    f.write(tmp_path / "summary.csv", rows)
+    with (tmp_path / "summary.csv").open() as fh:
+        written = list(csv.DictReader(fh))
+    assert len(written) == len(rows)
+    assert {"auc_cgm_recent", "auc_first_episode"} <= set(written[0])
+    assert written[0]["model"] == "coin_flips" and written[0]["auc_cgm_recent"] == ""
 
 
 def test_xgboost_in_its_own_process(tmp_path):

@@ -351,8 +351,11 @@ def write(path: Path, rows: list) -> None:
     if not rows:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Every key of every row, in first-seen order: rows may differ (the
+    # coin-flip row has no subgroup columns).
+    fields = list(dict.fromkeys(k for r in rows for k in r))
     with path.open("w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         w.writerows(rows)
 

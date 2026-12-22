@@ -1,5 +1,6 @@
 """Tests for the whole-record DKA oracle task and script, on invented data."""
 
+import csv
 import contextlib
 import importlib.util
 import io
@@ -466,3 +467,14 @@ def test_set_task_with_split_and_workers(oracle_root, tmp_path):
     tier5 = dataset.set_task(DKAOracleOSF(leak_tier=5), num_workers=2,
                              split=PatientSplit(ratios=(0.8, 0.1, 0.1), seed=0))
     assert sum(len(p) for p in tier5) == 8
+
+
+def test_write_keeps_columns_of_every_row(tmp_path):
+    o = _script()
+    rows = [{"tier": 4, "model": "coin_flips"},
+            {"tier": 4, "model": "logreg", "auc_cgm_users": 0.7}]
+    o.write(tmp_path / "s.csv", rows)
+    with (tmp_path / "s.csv").open() as fh:
+        written = list(csv.DictReader(fh))
+    assert [r["model"] for r in written] == ["coin_flips", "logreg"]
+    assert written[0]["auc_cgm_users"] == "" and written[1]["auc_cgm_users"] == "0.7"
