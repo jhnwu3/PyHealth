@@ -891,16 +891,58 @@ def _cgm_expr(column: str) -> "pl.Expr":
     return pl.when(value.is_nan()).then(None).otherwise(value)
 
 
+def cgm_frame(patient: Any) -> "pl.DataFrame":
+    """A patient's CGM readings as a Polars frame: ``timestamp``, ``value``.
+
+    The same readings as :func:`cgm_readings` (Dexcom ``EGV`` events and
+    Glooko CGM rows, one per minute and value, ``Low``/``High`` as 40/400),
+    sorted by time, but computed on the patient's tables in Polars instead
+    of building an event object per reading, which matters with years of
+    5-minute readings. Patient objects without DataFrame access fall back to
+    :func:`cgm_readings`.
+    """
+    import polars as pl
+
+    empty = pl.DataFrame(schema={"timestamp": pl.Datetime("ms"), "value": pl.Float64})
+    try:
+        dexcom = patient.get_events(event_type=DEXCOM_TABLE, return_df=True)
+        glooko = patient.get_events(event_type=GLOOKO_CGM_TABLE, return_df=True)
+    except TypeError:  # a patient object without DataFrame access
+        readings = cgm_readings(patient)
+        if not readings:
+            return empty
+        return pl.DataFrame({"timestamp": [t for t, _ in readings],
+                             "value": [float(v) for _, v in readings]},
+                            schema={"timestamp": pl.Datetime("ms"), "value": pl.Float64})
+    frames = []
+    kind, glucose = f"{DEXCOM_TABLE}/event_kind", f"{DEXCOM_TABLE}/glucose_mg_dl"
+    if dexcom.height and kind in dexcom.columns and glucose in dexcom.columns:
+        frames.append(
+            dexcom.filter(pl.col(kind).cast(pl.String).str.strip_chars().str.to_uppercase() == "EGV")
+            .select(pl.col("timestamp").cast(pl.Datetime("ms")), _cgm_expr(glucose).alias("value"))
+        )
+    glucose = f"{GLOOKO_CGM_TABLE}/cgm_glucose_value_mg_dl"
+    if glooko.height and glucose in glooko.columns:
+        frames.append(glooko.select(pl.col("timestamp").cast(pl.Datetime("ms")),
+                                    _cgm_expr(glucose).alias("value")))
+    if not frames:
+        return empty
+    return (
+        pl.concat(frames)
+        .drop_nulls()
+        .with_columns(pl.col("timestamp").dt.truncate("1m"))
+        .unique(["timestamp", "value"])
+        .sort(["timestamp", "value"])
+    )
+
+
 def binned_cgm(
     patient: Any, resolution: timedelta = timedelta(hours=1)
 ) -> Tuple[List[datetime], np.ndarray]:
     """Mean CGM reading per ``resolution`` step, from Dexcom and Glooko.
 
-    Gives the same readings as :func:`cgm_readings` (one per minute and
-    value across both sources), but works on the patient's tables in Polars
-    instead of building an event object per reading, which matters with
-    years of 5-minute readings. Steps start at multiples of ``resolution``
-    from midnight, so ``resolution`` must divide a day.
+    Uses :func:`cgm_frame`. Steps start at multiples of ``resolution`` from
+    midnight, so ``resolution`` must divide a day.
 
     Returns:
         ``(step starts, means)``, sorted, both empty without readings.
@@ -909,37 +951,12 @@ def binned_cgm(
         raise ValueError("resolution must divide a day")
     import polars as pl
 
-    try:
-        dexcom = patient.get_events(event_type=DEXCOM_TABLE, return_df=True)
-        glooko = patient.get_events(event_type=GLOOKO_CGM_TABLE, return_df=True)
-    except TypeError:  # a patient object without DataFrame access
-        readings = cgm_readings(patient)
-        if not readings:
-            return [], np.array([])
-        origin = readings[0][0].replace(hour=0, minute=0)
-        index = np.array([(time - origin) // resolution for time, _ in readings])
-        steps, inverse = np.unique(index, return_inverse=True)
-        means = np.bincount(inverse, weights=[v for _, v in readings]) / np.bincount(inverse)
-        return [origin + int(k) * resolution for k in steps], means
-    frames = []
-    kind, glucose = f"{DEXCOM_TABLE}/event_kind", f"{DEXCOM_TABLE}/glucose_mg_dl"
-    if dexcom.height and kind in dexcom.columns and glucose in dexcom.columns:
-        frames.append(
-            dexcom.filter(pl.col(kind).cast(pl.String).str.strip_chars().str.to_uppercase() == "EGV")
-            .select(pl.col("timestamp"), _cgm_expr(glucose).alias("value"))
-        )
-    glucose = f"{GLOOKO_CGM_TABLE}/cgm_glucose_value_mg_dl"
-    if glooko.height and glucose in glooko.columns:
-        frames.append(glooko.select(pl.col("timestamp"), _cgm_expr(glucose).alias("value")))
-    if not frames:
+    frame = cgm_frame(patient)
+    if not frame.height:
         return [], np.array([])
     step = f"{int(resolution.total_seconds())}s"
     binned = (
-        pl.concat(frames)
-        .drop_nulls()
-        .with_columns(pl.col("timestamp").dt.truncate("1m"))
-        .unique(["timestamp", "value"])
-        .group_by(pl.col("timestamp").dt.truncate(step).alias("start"))
+        frame.group_by(pl.col("timestamp").dt.truncate(step).alias("start"))
         .agg(pl.col("value").mean())
         .sort("start")
     )

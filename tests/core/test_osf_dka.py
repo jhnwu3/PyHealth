@@ -847,3 +847,21 @@ class TestMultimodalTask:
         assert task.output_schema == {"label": ("binary", {"pos_weight": "balanced"})}
         with pytest.raises(ValueError, match="Unknown fields"):
             self._task(fields=["zip"])
+
+
+def test_cgm_frame_matches_cgm_readings():
+    from datetime import timedelta
+
+    from pyhealth.tasks.dka_osf import cgm_frame, cgm_readings
+
+    t = datetime(2024, 1, 1, 8, 0, 30)
+    patient = _real_patient(
+        "C1",
+        dexcom=[(t, {"event_kind": "EGV", "glucose_mg_dl": "High"}),
+                (t, {"event_kind": "Insulin", "glucose_mg_dl": "90"}),
+                (t + timedelta(minutes=5), {"event_kind": "EGV", "glucose_mg_dl": "120"})],
+        glooko=[(t.replace(second=0), {"cgm_glucose_value_mg_dl": "400"}),
+                (t + timedelta(minutes=10), {"cgm_glucose_value_mg_dl": "Low"})])
+    frame = cgm_frame(patient)
+    assert list(zip(frame["timestamp"].to_list(), frame["value"].to_list())) == cgm_readings(patient)
+    assert cgm_frame(_real_patient("C2")).height == 0
