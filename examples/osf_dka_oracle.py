@@ -49,7 +49,7 @@ from osf_dka_debug import RunDiagnostics  # noqa: E402
 
 MIN_PATIENTS = 11
 DEFAULT_OUT = Path(__file__).resolve().parents[2] / "dka_results" / "oracle"
-MODELS = ("logreg", "xgboost", "transformer")
+MODELS = ("presence", "logreg", "xgboost", "transformer")
 
 
 def small(count: int, total: int) -> str:
@@ -70,7 +70,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--log-dir", help="Protected folder for the log and checkpoints.")
     p.add_argument("--out-dir", default=str(DEFAULT_OUT),
                    help="Aggregated results (outside the protected folder).")
-    p.add_argument("--leak-tier", type=int, nargs="+", default=[1, 2, 3], choices=[1, 2, 3])
+    p.add_argument("--leak-tier", type=int, nargs="+", default=[1, 2, 3, 4, 5],
+                   choices=[1, 2, 3, 4, 5],
+                   help="4: flat tokens, leaks cut, all patients; 5: tier 4 on CGM patients.")
     p.add_argument("--episode-days", type=int, default=7)
     p.add_argument("--models", nargs="+", default=list(MODELS), choices=MODELS)
     p.add_argument("--count-only", action="store_true", help="Data check only, no training.")
@@ -157,6 +159,14 @@ def data_check(samples: list, streams: tuple) -> tuple:
     print(f"  patients: {len(samples)}; DKA {n[1]}, no DKA {n[0]}")
     print(f"  {'has it':<28}{'DKA':>16}{'no DKA':>16}{'gap':>6}")
     items = [(st, lambda s, st=st: bool(real(s[st]))) for st in streams]
+    if streams == ("tokens",):  # tier 4+: which sources still add tokens
+        from pyhealth.tasks.dka_osf_oracle import token_stream
+
+        items += [(f"tokens from {src}",
+                   lambda s, src=src: any(token_stream(t) == src for t in real(s["tokens"])))
+                  for src in sorted({token_stream(t) for s in samples for t in real(s["tokens"])})]
+    items += [(f"source: {src}", lambda s, src=src: src in s.get("sources", ()))
+              for src in sorted({x for s in samples for x in s.get("sources", ())})]
     items += [(t, lambda s, t=t: any(t in s[st] for st in streams))
               for t in sorted({t for s in samples for st in streams for t in s[st]
                                if t.startswith("has:") or t == "cgm:yes"})]
@@ -233,6 +243,32 @@ def report(name: str, r: dict, coin: dict) -> None:
     print(f"  {name:<12} ROC-AUC {r['roc_auc']:.3f} ({r['roc_auc_low']:.2f}-"
           f"{r['roc_auc_high']:.2f})  PR-AUC {r['pr_auc']:.3f} ({r['pr_auc_low']:.2f}-"
           f"{r['pr_auc_high']:.2f})  -> {beats}")
+
+
+def subgroup_auc(y, p, mask) -> str:
+    """ROC-AUC inside a subgroup; blank unless both labels have 11+ patients."""
+    from sklearn.metrics import roc_auc_score
+
+    y, p, mask = np.asarray(y), np.asarray(p), np.asarray(mask, dtype=bool)
+    if y[mask].sum() < MIN_PATIENTS or (1 - y[mask]).sum() < MIN_PATIENTS:
+        return ""
+    return round(float(roc_auc_score(y[mask], p[mask])), 4)
+
+
+def presence(train, test):
+    """Logistic regression on which data sources a patient has, nothing else."""
+    from sklearn.linear_model import LogisticRegression
+
+    names = sorted({x for s in train for x in s.get("sources", ())})
+
+    def matrix(rows):
+        return np.array([[float(n in s.get("sources", ())) for n in names] for s in rows])
+
+    model = LogisticRegression(class_weight="balanced", max_iter=2000)
+    model.fit(matrix(train), [s["label"] for s in train])
+    weights = sorted(zip(names, model.coef_[0]), key=lambda kv: -abs(kv[1]))
+    return (model.predict_proba(matrix(test))[:, 1],
+            [{"token": f"source:{n}", "weight": round(float(w), 4)} for n, w in weights])
 
 
 def bag(train, others, streams):
@@ -329,7 +365,10 @@ def transformer(train, val, test, streams, args, device, out_dir, run_id):
     try:
         inverse = {st: {i: t for t, i in tr.input_processors[st].code_vocab.items()}
                    for st in streams}
-        stream_of = {t: st for st in streams for t in inverse[st].values()}
+        from pyhealth.tasks.dka_osf_oracle import token_stream
+
+        stream_of = {t: (token_stream(t) if st == "tokens" else st)
+                     for st in streams for t in inverse[st].values()}
         total, dka_total = defaultdict(float), defaultdict(float)
         count, dka_count = Counter(), Counter()
         model.eval()
@@ -343,7 +382,9 @@ def transformer(train, val, test, streams, args, device, out_dir, run_id):
                 rel = attr[st].detach().float().cpu()
                 for b in range(rel.shape[0]):
                     row = rel[b, 1:]  # position 0 is the stream's CLS
-                    row = row / (row.abs().sum() + 1e-12)  # share within the stream
+                    # Share within the stream; in tiers 4-5 (one flat stream)
+                    # that is a share of all of the patient's tokens.
+                    row = row / (row.abs().sum() + 1e-12)
                     for pos, idx in enumerate(token_ids[b, 1:].tolist()):
                         token = inverse[st].get(idx, "")
                         if idx == 0 or token.startswith("[") or pos >= len(row):
@@ -398,10 +439,16 @@ def run_tier(tier, raw, args, streams, out_root, ckpt_dir, run_id, diag) -> list
           f"{coin['roc_auc_high']:.2f})  PR-AUC {coin['pr_auc']:.3f} "
           f"({coin['pr_auc_low']:.2f}-{coin['pr_auc_high']:.2f})")
     rows = [{"run": run_id, "tier": tier, "model": "coin_flips",
-             **{k: round(float(v), 4) for k, v in coin.items()}}]
+             **{k: round(float(v), 4) for k, v in coin.items()},
+             "auc_cgm_users": "", "auc_no_cgm": ""}]
     for name in args.models:
         with diag.stage(f"{name} tier {tier}"):
-            if name == "transformer":
+            if name == "presence":
+                prob, weights = presence(train, test)
+                write(out_root / f"tier{tier}" / "presence_sources.csv", weights)
+                print("  presence top sources: " + ", ".join(
+                    f"{w['token']} ({w['weight']:+.2f})" for w in weights[:8]))
+            elif name == "transformer":
                 import torch
 
                 device = args.device
@@ -424,8 +471,13 @@ def run_tier(tier, raw, args, streams, out_root, ckpt_dir, run_id, diag) -> list
                     f"{w['token']} ({w['weight']:+.2f})" for w in weights[:10]))
             r = scores(y, prob)
             report(name, r, coin)
+            has_cgm = [s.get("has_cgm", 0) for s in test]
+            sub = {"auc_cgm_users": subgroup_auc(y, prob, has_cgm),
+                   "auc_no_cgm": subgroup_auc(y, prob, [not h for h in has_cgm])}
+            print(f"  {'':<12} within CGM users {sub['auc_cgm_users'] or 'n/a'}, "
+                  f"within non-CGM users {sub['auc_no_cgm'] or 'n/a'}")
             rows.append({"run": run_id, "tier": tier, "model": name,
-                         **{k: round(float(v), 4) for k, v in r.items()}})
+                         **{k: round(float(v), 4) for k, v in r.items()}, **sub})
     return rows
 
 
@@ -444,7 +496,6 @@ def main() -> None:
             torch.set_num_threads(1)
         from pyhealth.datasets import OSFDKADataset
         from pyhealth.tasks import DKAOracleOSF
-        from pyhealth.tasks.dka_osf_oracle import STREAMS
 
         tasks = {t: DKAOracleOSF(leak_tier=t, episode_days=args.episode_days)
                  for t in args.leak_tier}
@@ -463,7 +514,8 @@ def main() -> None:
 
     summary = []
     for tier, raw in by_tier.items():
-        summary += run_tier(tier, raw, args, STREAMS, out_root, ckpt_dir, diag.run_id, diag)
+        summary += run_tier(tier, raw, args, tasks[tier].stream_names, out_root, ckpt_dir,
+                            diag.run_id, diag)
     write(out_root / "summary.csv", summary)
     print(f"Saved aggregates to {out_root}")
     print("Done.")

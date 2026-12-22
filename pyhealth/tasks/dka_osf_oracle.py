@@ -15,8 +15,17 @@ Leak tiers remove more of what the DKA episode itself leaves behind:
    row of an encounter) within ``episode_days`` of a DKA.
 3. Tier 2 without utilization: no encounter stream, no ``n_*`` counts and
    no record length.
+4. Tier 3 without what attribution and coverage showed to leak, as one flat
+   token set: no IV or episode medications (mannitol, bicarbonate,
+   hypertonic saline, anything given IV), no presence tokens (``has:*``,
+   ``cgm:yes``/``cgm:none``), no demographics or social history (static
+   fields), office-visit JSON parsed to its visit type. All streams are
+   joined into one ``tokens`` sequence with a single ``[cls]`` and no
+   ``[none]``: a source a patient doesn't have adds no tokens.
+5. Tier 4 on patients with CGM only, so having CGM can't separate labels.
 """
 
+import re
 from collections import Counter
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -59,6 +68,15 @@ NONE = "[none]"
 # Codes the DKA admission itself produces (tier 2+): acidosis, ketonuria.
 EPISODE_CODE_PREFIXES = ("E872", "R824")
 
+# Tier 4+: medications given for a DKA episode (or IV at all), whatever the
+# date, since many orders have no date to filter on.
+EPISODE_MED_WORDS = ("mannitol", "bicarbonate")
+# Tier 4+: streams of static fields, dropped.
+STATIC_STREAMS = ("demographics", "social")
+#: The single input of tiers 4 and 5.
+FLAT_STREAM = "tokens"
+_VISITTYPE = re.compile(r"visittype'?\"?\s*:\s*'?\"?([^'\",}]+)", re.IGNORECASE)
+
 # Flag tables: (table, columns whose values become tokens, short name).
 FLAG_TABLES = (
     (DEPRESSION_TABLE, ("depressionflg", "suicideflg"), "depression"),
@@ -100,6 +118,48 @@ def word(value: Any, limit: int = 40) -> Optional[str]:
     return "_".join(text.split())[:limit]
 
 
+def episode_med(name: Any, route: Any = None) -> bool:
+    """True for an order given IV, or a drug used to treat a DKA episode."""
+    text = str(name or "").lower()
+    way = str(route or "").lower()
+    words = "".join(c if c.isalnum() else " " for c in text).split()
+    if "intraven" in way or way.strip() in ("iv", "iv push", "iv piggyback"):
+        return True
+    if "iv" in words or "intravenous" in text or any(w in text for w in EPISODE_MED_WORDS):
+        return True
+    return "sodium chloride" in text and ("3 %" in text or "3%" in text)
+
+
+def visit_types(value: Any) -> List[str]:
+    """Visit types inside an office-visit JSON cell, as token words."""
+    return list(dict.fromkeys(w for w in (word(m) for m in _VISITTYPE.findall(str(value or "")))
+                              if w))
+
+
+#: Token prefixes of each stream, to label tokens of the flat tier-4 input.
+_SOURCE_PREFIXES = (
+    ("diagnoses", ("dx:", "dxcat:")),
+    ("medications", ("med:", "med_class:")),
+    ("labs", ("a1c_", "cpep_", "ph_", "n_a1c", "n_cpep", "n_ph")),
+    ("encounters", ("enc:", "n_enc", "n_inpatient", "record_years")),
+    ("demographics", ("sex:", "age:", "race:", "eth:", "lang:", "payor:", "instype:",
+                      "zip3:", "bmi_max:")),
+    ("cgm", ("cgm", "n_cgm_days")),
+    ("flags", ("depression:", "mychart:", "wellness:", "officevisit:", "has:depression",
+               "has:mychart", "has:wellness", "has:officevisit")),
+)
+
+
+def token_stream(token: str) -> str:
+    """The stream a token comes from, e.g. ``"labs"`` for ``a1c_max:9-10``."""
+    for stream, prefixes in _SOURCE_PREFIXES:
+        if token.startswith(prefixes):
+            return stream
+    if token.split(":")[0] in SOCIAL_COLUMNS:
+        return "social"
+    return "pump"
+
+
 def med_tokens(name: Any) -> List[str]:
     """Tokens for one medication order: its first two words and drug classes."""
     text = str(name or "").lower()
@@ -127,6 +187,9 @@ class DKAOracleOSF(BaseTask):
 
     Inputs: nine token streams (see :data:`STREAMS`), each a ``sequence``
     starting with ``[cls]``; an empty stream is ``[cls] [none]``.
+    From tier 4 the streams below are joined into one ``tokens`` sequence
+    with a single ``[cls]`` and no ``[none]``. Every sample also has
+    ``has_cgm`` and ``sources`` (data sources present), which are not inputs.
 
     - ``diagnoses``: ICD-10 codes from the diagnosis table, DKA codes
       removed, first-seen order.
@@ -147,7 +210,7 @@ class DKAOracleOSF(BaseTask):
       days logged and Glooko medication names.
 
     Args:
-        leak_tier: 1, 2 or 3 (see the module docstring).
+        leak_tier: 1 to 5 (see the module docstring).
         episode_days: Rows this close to a DKA are removed in tiers 2+.
 
     Examples:
@@ -161,11 +224,11 @@ class DKAOracleOSF(BaseTask):
     task_name: str = "DKAOracleOSF"
 
     def __init__(self, leak_tier: int = 1, episode_days: int = 7) -> None:
-        if leak_tier not in (1, 2, 3):
-            raise ValueError("leak_tier must be 1, 2 or 3")
+        if leak_tier not in (1, 2, 3, 4, 5):
+            raise ValueError("leak_tier must be 1, 2, 3, 4 or 5")
         self.leak_tier = leak_tier
         self.episode = timedelta(days=episode_days)
-        self.input_schema: Dict[str, Any] = {s: "sequence" for s in STREAMS}
+        self.input_schema: Dict[str, Any] = {s: "sequence" for s in self.stream_names}
         self.output_schema: Dict[str, Any] = {"label": "binary"}
         super().__init__()
 
@@ -175,6 +238,11 @@ class DKAOracleOSF(BaseTask):
         return [DX_TABLE, SOCIAL_TABLE, MEDS_TABLE, PH_TABLE, A1C_TABLE, CPEP_TABLE,
                 BASEPOP_TABLE, DEPRESSION_TABLE, MYCHART_TABLE, WELLNESS_TABLE,
                 OFFICE_TABLE, DEXCOM_TABLE, GLOOKO_CGM_TABLE, *GLOOKO_PUMP_TABLES]
+
+    @property
+    def stream_names(self) -> Tuple[str, ...]:
+        """Input sequences: the nine streams, or one flat ``tokens`` (tier 4+)."""
+        return (FLAT_STREAM,) if self.leak_tier >= 4 else STREAMS
 
     # -- helpers ------------------------------------------------------------
 
@@ -190,7 +258,7 @@ class DKAOracleOSF(BaseTask):
                 and str(getattr(e, "pat_enc_csn_id", "") or "") not in near_csns]
 
     def _counts(self, tokens: List[str]) -> List[str]:
-        """Drops utilization counts in tier 3."""
+        """Drops utilization counts in tier 3 and up."""
         if self.leak_tier < 3:
             return tokens
         return [t for t in tokens if not t.startswith("n_") and ":n_" not in t]
@@ -217,7 +285,8 @@ class DKAOracleOSF(BaseTask):
 
     # -- streams ------------------------------------------------------------
 
-    def streams(self, patient: Any) -> Dict[str, List[str]]:
+    def streams(self, patient: Any,
+                readings: Optional[List[Tuple[datetime, float]]] = None) -> Dict[str, List[str]]:
         """The patient's token streams, without CLS or padding."""
         dkas = dka_times(patient)
         base = patient.get_events(event_type=BASEPOP_TABLE)
@@ -242,6 +311,9 @@ class DKAOracleOSF(BaseTask):
                 codes.append("dx:" + code)
         s["diagnoses"] = list(dict.fromkeys(codes))
 
+        if self.leak_tier >= 4:
+            meds = [e for e in meds if not episode_med(getattr(e, "name", None),
+                                                       getattr(e, "order_route", None))]
         s["medications"] = list(dict.fromkeys(
             t for e in meds for t in med_tokens(getattr(e, "name", None))))
 
@@ -307,16 +379,44 @@ class DKAOracleOSF(BaseTask):
             if events:
                 flags.append(f"has:{short}")
             for c in columns:
+                if c == "zde" and self.leak_tier >= 4:
+                    flags += [f"{short}:visittype={w}" for w in dict.fromkeys(
+                        v for e in events for v in visit_types(getattr(e, c, None)))]
+                    continue
                 flags += [f"{short}:{c}={w}" for w in dict.fromkeys(
                     word(getattr(e, c, None)) for e in events) if w]
         s["flags"] = flags
 
-        s["cgm"] = self._cgm_tokens(patient)
+        s["cgm"] = self._cgm_tokens(patient, readings)
         s["pump"] = self._counts(self._pump_tokens(patient))
+        if self.leak_tier >= 4:
+            for name in STATIC_STREAMS:
+                s[name] = []
+            for name in s:
+                s[name] = [t for t in s[name]
+                           if not t.startswith("has:") and t not in ("cgm:yes", "cgm:none")]
         return s
 
-    def _cgm_tokens(self, patient: Any) -> List[str]:
-        readings = cgm_readings(patient)
+    def sources(self, patient: Any, has_cgm: bool) -> List[str]:
+        """Which data sources the patient has at all, before any cuts.
+
+        Not a model input: the presence-only baseline and the coverage check
+        use it to measure how much "having the data" alone separates labels.
+        """
+        out = ["cgm"] if has_cgm else []
+        for name, tables in (
+            ("diagnoses", (DX_TABLE,)), ("medications", (MEDS_TABLE,)),
+            ("a1c", (A1C_TABLE,)), ("c_peptide", (CPEP_TABLE,)), ("ph", (PH_TABLE,)),
+            ("social", (SOCIAL_TABLE,)), ("pump", GLOOKO_PUMP_TABLES),
+            *((short, (table,)) for table, _, short in FLAG_TABLES),
+        ):
+            if any(patient.get_events(event_type=t) for t in tables):
+                out.append(name)
+        return out
+
+    def _cgm_tokens(self, patient: Any,
+                    readings: Optional[List[Tuple[datetime, float]]] = None) -> List[str]:
+        readings = cgm_readings(patient) if readings is None else readings
         if not readings:
             return ["cgm:none"]
         v = np.array([r for _, r in readings], dtype=float)
@@ -367,8 +467,19 @@ class DKAOracleOSF(BaseTask):
         """
         from .dka_osf import dka_label
 
+        readings = cgm_readings(patient)
+        if self.leak_tier == 5 and not readings:
+            return []
         sample: Dict[str, Any] = {"patient_id": patient.patient_id}
-        for name, tokens in self.streams(patient).items():
-            sample[name] = [CLS] + (tokens or [NONE])
+        streams = self.streams(patient, readings)
+        if self.leak_tier >= 4:
+            # One flat set: a source the patient lacks adds nothing, no [none].
+            sample[FLAT_STREAM] = [CLS] + list(dict.fromkeys(
+                t for tokens in streams.values() for t in tokens))
+        else:
+            for name, tokens in streams.items():
+                sample[name] = [CLS] + (tokens or [NONE])
         sample["label"] = dka_label(patient)
+        sample["has_cgm"] = int(bool(readings))
+        sample["sources"] = self.sources(patient, bool(readings))
         return [sample]

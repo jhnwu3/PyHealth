@@ -198,3 +198,95 @@ print("MODELS", [r["model"] for r in rows])
                          timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
     assert "MODELS ['coin_flips', 'logreg', 'xgboost', 'transformer']" in out.stdout
+
+
+# -- tiers 4 and 5 ------------------------------------------------------------
+
+def _rich_patient(pid, dka=False, cgm=True):
+    """``_patient`` plus CGM, an IV episode drug, social history and a visit JSON."""
+    from pyhealth.tasks.dka_osf import GLOOKO_CGM_TABLE, SOCIAL_TABLE
+    from pyhealth.tasks.dka_osf_oracle import OFFICE_TABLE
+
+    p = _patient(pid, dka=dka, depression=True)
+    p._events[MEDS_TABLE] = p._events[MEDS_TABLE] + [
+        _Event(None, pat_enc_csn_id="9", name="MANNITOL 20 % IV SOLN", order_route="Intravenous"),
+        _Event(None, pat_enc_csn_id="9", name="ONDANSETRON 4 MG", order_route="IV"),
+        _Event(None, pat_enc_csn_id="1", name="SERTRALINE 50 MG TABLET", order_route="Oral")]
+    p._events[SOCIAL_TABLE] = [_Event(T0, smoking_frequency="Never")]
+    p._events[OFFICE_TABLE] = [_Event(None, zde="[{'visittype': 'Education', 'vsa': [{'x': 1}]}]")]
+    if cgm:
+        p._events[GLOOKO_CGM_TABLE] = [
+            _Event(T0 + timedelta(days=10, minutes=5 * k), cgm_glucose_value_mg_dl=str(150 + k))
+            for k in range(300)]
+    return p
+
+
+def test_tier4_is_one_flat_set_without_leaks_or_missing_tokens():
+    from pyhealth.tasks.dka_osf_oracle import FLAT_STREAM, token_stream
+
+    task = DKAOracleOSF(leak_tier=4)
+    assert task.stream_names == (FLAT_STREAM,) and task.input_schema == {"tokens": "sequence"}
+    with_cgm = task(_rich_patient("a", dka=True))[0]
+    without = task(_rich_patient("b", cgm=False))[0]
+    for s in (with_cgm, without):
+        toks = s["tokens"]
+        assert toks[0] == CLS and toks.count(CLS) == 1 and NONE not in toks
+        assert not set(STREAMS) & set(s)
+        assert not any(t.startswith(("has:", "n_", "enc:", "sex:", "age:", "race:", "zip3:",
+                                     "payor:", "smoking_frequency:")) for t in toks)
+        assert not any("mannitol" in t or "ondansetron" in t for t in toks)
+        assert "med:sertraline_mg" in toks and "officevisit:visittype=education" in toks
+        assert "cgm:yes" not in toks and "cgm:none" not in toks
+    assert any(t.startswith("cgm_mean:") for t in with_cgm["tokens"])
+    assert not any(token_stream(t) == "cgm" for t in without["tokens"])
+    assert with_cgm["has_cgm"] == 1 and without["has_cgm"] == 0
+    assert "cgm" in with_cgm["sources"] and "cgm" not in without["sources"]
+    assert "medications" in without["sources"]
+
+
+def test_tier5_keeps_only_cgm_patients():
+    task = DKAOracleOSF(leak_tier=5)
+    assert task(_rich_patient("b", cgm=False)) == []
+    assert task(_rich_patient("a"))[0]["has_cgm"] == 1
+
+
+def test_token_stream():
+    from pyhealth.tasks.dka_osf_oracle import episode_med, token_stream, visit_types
+
+    assert token_stream("dx:E109") == "diagnoses" and token_stream("dxcat:E11") == "diagnoses"
+    assert token_stream("a1c_max:9-10") == "labs" and token_stream("cgm_cv:0.3-0.36") == "cgm"
+    assert token_stream("mychart:mychartpt=0") == "flags"
+    assert token_stream("insulin_daily:40-60") == "pump"
+    assert token_stream("smoking_frequency:never") == "social"
+    assert episode_med("Sodium bicarbonate 650 mg") and episode_med("NS 3 % sodium chloride")
+    assert not episode_med("insulin glargine", "Subcutaneous")
+    assert visit_types('[{"visittype": "Office Visit"}, {"visittype": "Telemedicine"}]') == [
+        "office_visit", "telemedicine"]
+
+
+def test_tier4_run_with_presence_baseline_and_attribution(tmp_path):
+    oracle = _script()
+    task = DKAOracleOSF(leak_tier=4)
+    raw = []
+    for i in range(240):
+        dka = i % 3 == 0
+        raw += task(_rich_patient(f"p{i}", dka=dka, cgm=(i % 2 == 0)))
+    args = Namespace(count_only=False, seed=1, models=["presence", "logreg", "transformer"],
+                     max_tokens=512, epochs=2, patience=None, lr=1e-2, batch_size=16,
+                     device="cpu")
+
+    class Diag:
+        @contextlib.contextmanager
+        def stage(self, name):
+            yield
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        rows = oracle.run_tier(4, raw, args, task.stream_names, tmp_path, str(tmp_path / "c"),
+                               "t", Diag())
+    assert [r["model"] for r in rows] == ["coin_flips", "presence", "logreg", "transformer"]
+    assert all("auc_cgm_users" in r and "auc_no_cgm" in r for r in rows)
+    assert (tmp_path / "tier4" / "presence_sources.csv").exists()
+    chefer = (tmp_path / "tier4" / "chefer_tokens.csv").read_text()
+    assert "a1c_max" in chefer and ",labs," in chefer  # flat tokens labelled by source
+    coverage = (tmp_path / "tier4" / "coverage.csv").read_text()
+    assert "tokens from labs" in coverage and "source: cgm" in coverage
