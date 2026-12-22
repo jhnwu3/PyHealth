@@ -2,35 +2,42 @@
 
 One sample per patient (:class:`~pyhealth.tasks.DKAOracleOSF`), from the
 whole record, future included, so this measures association, not
-prediction. Patients are split once (80/10/10, ``--seed``) and every model
-is compared with coin flips on the same test patients.
+prediction. Patients are split once by patient (80/10/10, ``--seed``, not
+stratified by label) and every model is compared with coin flips on the
+same test patients.
 
-Steps:
+Steps, per leak tier:
 
-1. Collect each patient's token streams (one pass over the data).
-2. Map tokens held by fewer than 11 patients to coarser ones.
-3. Data check: how many DKA and non-DKA patients have each stream, and a
-   leak screen of single tokens that separate the labels almost perfectly.
-4. Train logistic regression (L1) and XGBoost on the bag of tokens, and a
-   PyHealth Transformer on the streams; test each against coin flips.
-5. Attribute the Transformer with CheferRelevance: mean relevance per
+1. ``dataset.set_task(task, split=PatientSplit(...))`` builds each
+   patient's token streams in ``--num-workers`` processes, caches them in
+   ``--cache-dir`` and fits the token vocabulary on training patients only
+   (a token unseen in training becomes the unknown token).
+2. Data check on all three parts: how many DKA and non-DKA patients have
+   each stream, and a leak screen of single tokens that separate the labels
+   almost perfectly.
+3. Train logistic regression (L1) and XGBoost on the bag of tokens (decoded
+   from the processed samples), and a PyHealth Transformer on the samples
+   themselves; test each against coin flips.
+4. Attribute the Transformer with CheferRelevance: mean relevance per
    token, over the test patients who have it.
 
-Only aggregates are printed and saved (counts under 11 as ``<11``); the
-checkpoints stay in ``--log-dir``. Run it on the protected machine, with
+Only aggregates are printed and saved: counts under 11 as ``<11``, and no
+token held by fewer than 11 patients appears in any file. The checkpoints
+stay in ``--log-dir``. Run it on the protected machine, with
 ``$PHI`` the protected folder::
 
     python examples/osf_dka_oracle.py --root $PHI/raw/osf_csv \\
         --cache-dir $PHI/cache --derived-dir $PHI/derived \\
-        --log-dir $PHI/logs --leak-tier 1 2 3 --count-only
+        --log-dir $PHI/logs --leak-tier 1 2 3 4 5 --num-workers 6 --count-only
 
-Then the same with ``--count-only`` left out to train.
+Then the same with ``--count-only`` left out to train; it reuses the
+samples cached by the first run (same tiers, ``--seed`` and
+``--max-tokens``).
 """
 
 import argparse
 import csv
 import sys
-import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -81,82 +88,79 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--patience", type=int, default=5)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--batch-size", type=int, default=64)
-    p.add_argument("--max-tokens", type=int, default=512, help="Longest stream kept.")
+    p.add_argument("--max-tokens", type=int, default=512,
+                   help="Longest stream kept, [cls] included.")
     p.add_argument("--device", default="auto")
     p.add_argument("--dev", action="store_true", help="PyHealth dev mode (few patients).")
     p.add_argument("--rebuild", action="store_true")
-    p.add_argument("--num-workers", type=int, default=1)
+    p.add_argument("--num-workers", type=int, default=6,
+                   help="Processes that build the samples (and load the dataset).")
     return p.parse_args()
 
 
 # -- data ---------------------------------------------------------------------
 
-def collect(patients, tasks: dict) -> dict:
-    """One pass over the patients: ``{tier: [sample, ...]}``."""
-    out = {tier: [] for tier in tasks}
-    start = time.monotonic()
-    for i, patient in enumerate(patients, 1):
-        for tier, task in tasks.items():
-            out[tier].extend(task(patient))
-        if i % 250 == 0:
-            print(f"  {i} patients ({time.monotonic() - start:.0f}s)", flush=True)
-    return out
+#: Vocabulary entries that are not tokens of the record.
+SPECIAL = ("<pad>", "<unk>")
 
 
-def coarsen(samples: list, streams: tuple, max_tokens: int) -> list:
-    """Maps tokens held by fewer than 11 patients to coarser tokens.
+def split_tier(dataset, task, args) -> tuple:
+    """The tier's train, validation and test SampleDatasets (80/10/10 by patient).
 
-    A rare diagnosis code becomes its 3-character category (``dxcat:E11``);
-    anything still rare becomes ``<prefix>:[rare]``. Counts ignore labels.
+    ``set_task`` builds the samples in ``--num-workers`` processes, caches
+    them, and fits the token vocabularies on the training patients only.
     """
-    def patients_with(rows):
-        c = Counter()
-        for row in rows:
-            c.update(set(row))
-        return c
+    from pyhealth.datasets import PatientSplit
 
-    counts = patients_with(s[st] for s in samples for st in streams)
+    return dataset.set_task(task, num_workers=args.num_workers,
+                            split=PatientSplit(ratios=(0.8, 0.1, 0.1), seed=args.seed))
 
-    def step1(t):
-        if counts[t] >= MIN_PATIENTS or t.startswith("["):
-            return t
-        return "dxcat:" + t[3:6] if t.startswith("dx:") else t
 
-    mapped = [{st: [step1(t) for t in s[st]] for st in streams} for s in samples]
-    counts = patients_with(m[st] for m in mapped for st in streams)
-    out = []
-    for s, m in zip(samples, mapped):
-        new = dict(s)
+def decode(samples, streams: tuple) -> list:
+    """Processed samples back to token lists, for the bag-of-tokens models.
+
+    Each row has ``patient_id``, ``label`` (0/1), ``has_cgm``, ``sources``
+    and, per stream, its tokens without ``[cls]``, ``[none]``, padding or
+    unknown (a token only seen outside training maps to the unknown index).
+    """
+    inverse = {st: {i: t for t, i in samples.input_processors[st].code_vocab.items()}
+               for st in streams}
+    label_of = {i: lab for lab, i in samples.output_processors["label"].label_vocab.items()}
+    rows = []
+    for s in samples:
+        row = {"patient_id": s["patient_id"],
+               "label": int(label_of[int(round(float(np.asarray(s["label"]).reshape(-1)[0])))]),
+               "has_cgm": int(s.get("has_cgm", 0)), "sources": list(s.get("sources", ()))}
         for st in streams:
-            toks = [t if counts[t] >= MIN_PATIENTS or t.startswith("[")
-                    else t.split(":")[0] + ":[rare]" for t in m[st]]
-            new[st] = list(dict.fromkeys(toks))[:max_tokens]
-        out.append(new)
-    return out
+            ids = np.asarray(s[st]).reshape(-1).tolist()
+            row[st] = [t for t in (inverse[st].get(int(i), "") for i in ids)
+                       if t and t not in SPECIAL and not t.startswith("[")]
+        rows.append(row)
+    return rows
 
 
-def split(samples: list, seed: int) -> tuple:
-    """80/10/10 by patient, stratified by label."""
-    rng = np.random.default_rng(seed)
-    parts = ([], [], [])
-    for label in (0, 1):
-        idx = [i for i, s in enumerate(samples) if s["label"] == label]
-        rng.shuffle(idx)
-        a, b = int(0.8 * len(idx)), int(0.9 * len(idx))
-        for part, chunk in zip(parts, (idx[:a], idx[a:b], idx[b:])):
-            part.extend(chunk)
-    return tuple([samples[i] for i in sorted(p)] for p in parts)
+def patient_counts(rows: list, streams: tuple) -> Counter:
+    """How many patients hold each token."""
+    counts = Counter()
+    for s in rows:
+        counts.update({t for st in streams for t in s[st]})
+    return counts
 
 
 def real(tokens: list) -> list:
-    """Tokens other than ``[cls]``, ``[none]`` and ``[rare]`` markers."""
+    """Tokens other than ``[cls]`` and ``[none]`` markers."""
     return [t for t in tokens if not t.startswith("[")]
 
 
 def data_check(samples: list, streams: tuple) -> tuple:
-    """Coverage by label and a single-token leak screen."""
+    """Coverage by label and a single-token leak screen.
+
+    Tokens held by fewer than 11 patients are left out of both.
+    """
+    common = {t for t, k in patient_counts(samples, streams).items() if k >= MIN_PATIENTS}
     n = Counter(s["label"] for s in samples)
-    print(f"  patients: {len(samples)}; DKA {n[1]}, no DKA {n[0]}")
+    print(f"  patients: {len(samples)}; DKA {small(n[1], len(samples))}, "
+          f"no DKA {small(n[0], len(samples))}")
     print(f"  {'has it':<28}{'DKA':>16}{'no DKA':>16}{'gap':>6}")
     items = [(st, lambda s, st=st: bool(real(s[st]))) for st in streams]
     if streams == ("tokens",):  # tier 4+: which sources still add tokens
@@ -169,7 +173,7 @@ def data_check(samples: list, streams: tuple) -> tuple:
               for src in sorted({x for s in samples for x in s.get("sources", ())})]
     items += [(t, lambda s, t=t: any(t in s[st] for st in streams))
               for t in sorted({t for s in samples for st in streams for t in s[st]
-                               if t.startswith("has:") or t == "cgm:yes"})]
+                               if (t.startswith("has:") or t == "cgm:yes") and t in common})]
     rows = []
     for name, has in items:
         k = {lab: sum(has(s) for s in samples if s["label"] == lab) for lab in (0, 1)}
@@ -185,13 +189,13 @@ def data_check(samples: list, streams: tuple) -> tuple:
     for s in samples:
         have[s["label"]].update({t for st in streams for t in real(s[st])})
     screen = []
-    for t in set(have[0]) | set(have[1]):
+    for t in (set(have[0]) | set(have[1])) & common:
         p1, p0 = have[1][t] / max(n[1], 1), have[0][t] / max(n[0], 1)
         screen.append({"token": t, "dka": small(have[1][t], n[1]),
                        "no_dka": small(have[0][t], n[0]),
                        "dka_pct": round(100 * p1, 1), "no_dka_pct": round(100 * p0, 1),
                        "auc": round(0.5 + (p1 - p0) / 2, 3)})
-    screen.sort(key=lambda r: -abs(r["auc"] - 0.5))
+    screen.sort(key=lambda r: (-abs(r["auc"] - 0.5), r["token"]))
     print("  Leak screen: tokens that separate the labels most on their own "
           "(% of DKA, % of no-DKA patients, ROC-AUC of the token alone):")
     for r in screen[:15]:
@@ -289,8 +293,11 @@ def bag(train, others, streams):
     return vocab, matrix(train), [matrix(o) for o in others]
 
 
-def tabular(name, train, val, test, streams, seed):
-    """Fits one tabular model; returns test scores and per-token weights."""
+def tabular(name, train, val, test, streams, seed, common=None):
+    """Fits one tabular model; returns test scores and per-token weights.
+
+    Only tokens in ``common`` (held by 11+ patients) are reported.
+    """
     vocab, xtr, (xva, xte) = bag(train, (val, test), streams)
     ytr = np.array([s["label"] for s in train])
     yva = np.array([s["label"] for s in val])
@@ -327,43 +334,35 @@ def tabular(name, train, val, test, streams, seed):
         weight = model.feature_importances_
     prob = model.predict_proba(xte)[:, 1]
     ranked = sorted(zip(vocab, weight), key=lambda kv: -abs(kv[1]))
-    return prob, [{"token": t, "weight": round(float(w), 4)} for t, w in ranked if w != 0][:100]
+    return prob, [{"token": t, "weight": round(float(w), 4)} for t, w in ranked
+                  if w != 0 and (common is None or t in common)][:100]
 
 
-def transformer(train, val, test, streams, args, device, out_dir, run_id):
-    """Trains a PyHealth Transformer; returns test scores and Chefer relevance."""
-    from pyhealth.datasets import create_sample_dataset, get_dataloader
+def transformer(train, val, test, test_rows, streams, args, device, out_dir, run_id):
+    """Trains a PyHealth Transformer on the split SampleDatasets.
+
+    Returns test scores in the order of ``test_rows`` and Chefer relevance.
+    """
+    from pyhealth.datasets import get_dataloader
     from pyhealth.interpret.methods import CheferRelevance
     from pyhealth.models import Transformer
     from pyhealth.trainer import Trainer
 
-    schema = {st: "sequence" for st in streams}
-    keep = ("patient_id", "label", *streams)
-
-    def ds(rows, fitted=None):
-        return create_sample_dataset(
-            samples=[{k: s[k] for k in keep} for s in rows], input_schema=schema,
-            output_schema={"label": "binary"}, dataset_name="osf_dka_oracle",
-            input_processors=fitted.input_processors if fitted else None,
-            output_processors=fitted.output_processors if fitted else None)
-
-    tr = ds(train)
-    va, te = ds(val, tr), ds(test, tr)
-    model = Transformer(dataset=tr, embedding_dim=64, heads=2, num_layers=2, dropout=0.3)
+    model = Transformer(dataset=train, embedding_dim=64, heads=2, num_layers=2, dropout=0.3)
     trainer = Trainer(model=model, device=device, output_path=out_dir,
                       exp_name=f"{run_id}_oracle_transformer", metrics=["roc_auc", "pr_auc"])
-    trainer.train(train_dataloader=get_dataloader(tr, batch_size=args.batch_size, shuffle=True),
-                  val_dataloader=get_dataloader(va, batch_size=args.batch_size, shuffle=False),
+    trainer.train(train_dataloader=get_dataloader(train, batch_size=args.batch_size, shuffle=True),
+                  val_dataloader=get_dataloader(val, batch_size=args.batch_size, shuffle=False),
                   epochs=args.epochs, monitor="roc_auc", optimizer_params={"lr": args.lr},
                   patience=args.patience)
-    loader = get_dataloader(te, batch_size=args.batch_size, shuffle=False)
+    loader = get_dataloader(test, batch_size=args.batch_size, shuffle=False)
     _, prob, _, ids = trainer.inference(loader, return_patient_ids=True)
     by_id = dict(zip(ids, np.asarray(prob).reshape(-1)))
-    prob = np.array([by_id[s["patient_id"]] for s in test])
+    prob = np.array([by_id[s["patient_id"]] for s in test_rows])
 
     relevance = []
     try:
-        inverse = {st: {i: t for t, i in tr.input_processors[st].code_vocab.items()}
+        inverse = {st: {i: t for t, i in train.input_processors[st].code_vocab.items()}
                    for st in streams}
         from pyhealth.tasks.dka_osf_oracle import token_stream
 
@@ -387,7 +386,8 @@ def transformer(train, val, test, streams, args, device, out_dir, run_id):
                     row = row / (row.abs().sum() + 1e-12)
                     for pos, idx in enumerate(token_ids[b, 1:].tolist()):
                         token = inverse[st].get(idx, "")
-                        if idx == 0 or token.startswith("[") or pos >= len(row):
+                        if idx == 0 or token in SPECIAL or token.startswith("[") \
+                                or pos >= len(row):
                             continue
                         total[token] += float(row[pos])
                         count[token] += 1
@@ -419,18 +419,25 @@ def write(path: Path, rows: list) -> None:
         w.writerows(rows)
 
 
-def run_tier(tier, raw, args, streams, out_root, ckpt_dir, run_id, diag) -> list:
-    """Data check, then (unless --count-only) every model against coin flips."""
+def run_tier(tier, parts, args, streams, out_root, ckpt_dir, run_id, diag) -> list:
+    """Data check, then (unless --count-only) every model against coin flips.
+
+    ``parts`` are the tier's train, validation and test SampleDatasets, as
+    :func:`split_tier` returns them.
+    """
     print("-" * 70)
     print(f"Leak tier {tier}")
-    samples = coarsen(raw, streams, args.max_tokens)
+    train_ds, val_ds, test_ds = parts
+    with diag.stage(f"decode tier {tier}"):
+        train, val, test = (decode(part, streams) for part in parts)
+    common = {t for t, k in patient_counts(train + val + test, streams).items()
+              if k >= MIN_PATIENTS}
     with diag.stage(f"data check tier {tier}"):
-        coverage, screen = data_check(samples, streams)
+        coverage, screen = data_check(train + val + test, streams)
         write(out_root / f"tier{tier}" / "coverage.csv", coverage)
         write(out_root / f"tier{tier}" / "leak_screen.csv", screen)
     if args.count_only:
         return []
-    train, val, test = split(samples, args.seed)
     y = np.array([s["label"] for s in test])
     print(f"  split: {len(train)} / {len(val)} / {len(test)} patients; "
           f"test DKA {small(int(y.sum()), len(y))}")
@@ -455,8 +462,8 @@ def run_tier(tier, raw, args, streams, out_root, ckpt_dir, run_id, diag) -> list
                 if device == "auto":
                     device = "cuda:0" if torch.cuda.is_available() else (
                         "mps" if torch.backends.mps.is_available() else "cpu")
-                prob, attribution = transformer(train, val, test, streams, args, device,
-                                                ckpt_dir, f"{run_id}_tier{tier}")
+                prob, attribution = transformer(train_ds, val_ds, test_ds, test, streams, args,
+                                                device, ckpt_dir, f"{run_id}_tier{tier}")
                 write(out_root / f"tier{tier}" / "chefer_tokens.csv", attribution)
                 if attribution:
                     print("  Chefer relevance, top tokens (share of a stream's relevance, "
@@ -465,7 +472,7 @@ def run_tier(tier, raw, args, streams, out_root, ckpt_dir, run_id, diag) -> list
                         print(f"    {r['token']:<40}{r['mean_relevance']:>8.3f}"
                               f"  ({r['stream']}, {small(r['test_patients'], len(test))} pts)")
             else:
-                prob, weights = tabular(name, train, val, test, streams, args.seed)
+                prob, weights = tabular(name, train, val, test, streams, args.seed, common)
                 write(out_root / f"tier{tier}" / f"{name}_tokens.csv", weights)
                 print(f"  {name} top tokens: " + ", ".join(
                     f"{w['token']} ({w['weight']:+.2f})" for w in weights[:10]))
@@ -497,10 +504,12 @@ def main() -> None:
         from pyhealth.datasets import OSFDKADataset
         from pyhealth.tasks import DKAOracleOSF
 
-        tasks = {t: DKAOracleOSF(leak_tier=t, episode_days=args.episode_days)
+        tasks = {t: DKAOracleOSF(leak_tier=t, episode_days=args.episode_days,
+                                 max_tokens=args.max_tokens)
                  for t in args.leak_tier}
         print(f"  settings: task=oracle leak_tiers={args.leak_tier} "
-              f"episode_days={args.episode_days} seed={args.seed} models={args.models}")
+              f"episode_days={args.episode_days} seed={args.seed} models={args.models} "
+              f"num_workers={args.num_workers}")
 
     with diag.stage("dataset"):
         dataset = OSFDKADataset(
@@ -509,12 +518,11 @@ def main() -> None:
             derived_dir=args.derived_dir, rebuild=args.rebuild, cache_dir=args.cache_dir,
             num_workers=args.num_workers, dev=args.dev)
 
-    with diag.stage("collect"):
-        by_tier = collect(dataset.iter_patients(), tasks)
-
     summary = []
-    for tier, raw in by_tier.items():
-        summary += run_tier(tier, raw, args, tasks[tier].stream_names, out_root, ckpt_dir,
+    for tier, task in tasks.items():
+        with diag.stage(f"samples tier {tier}"):
+            parts = split_tier(dataset, task, args)
+        summary += run_tier(tier, parts, args, task.stream_names, out_root, ckpt_dir,
                             diag.run_id, diag)
     write(out_root / "summary.csv", summary)
     print(f"Saved aggregates to {out_root}")

@@ -116,8 +116,53 @@ def test_negative_subsample_is_capped_and_repeatable():
     assert sum(s["label"] for s in a) == sum(s["label"] for s in _task()(_patient("P2", rows)))
 
 
+def test_daily_cgm_matches_the_reading_loop():
+    """The Polars per-day CGM channels equal a plain loop over cgm_readings."""
+    from collections import defaultdict
+
+    from pyhealth.tasks.dka_osf import cgm_readings
+    from pyhealth.tasks.dka_osf_forecast import _Daily
+
+    rows = _record()
+    rows += [("glooko_cgm", START + timedelta(days=380, minutes=m), {"cgm_glucose_value_mg_dl": v})
+             for m, v in ((3, "Low"), (7, "High"), (11, "65"), (11, "65"), (400, "260"))]
+    patient = _patient("P1", rows)
+    d = _Daily()
+    _task()._cgm(patient, d)
+    by_day, hours = defaultdict(list), defaultdict(set)
+    for t, v in cgm_readings(patient):
+        by_day[t.date()].append(v)
+        hours[t.date()].add(t.hour)
+    assert set(d.values) == set(by_day)
+    for day, values in by_day.items():
+        v = np.asarray(values)
+        want = {"cgm_mean": v.mean(), "cgm_min": v.min(), "cgm_max": v.max(),
+                "cgm_above250": (v > 250).mean(), "cgm_below70": (v < 70).mean(),
+                "cgm_hours": float(len(hours[day]))}
+        assert set(d.values[day]) == set(want)
+        for k, w in want.items():
+            assert np.isclose(d.values[day][k], w, rtol=1e-12), (day, k)
+
+
+def test_window_summary():
+    from pyhealth.tasks.dka_osf_forecast import CHANNEL_NAMES, window_summary
+
+    idx = {n: i for i, n in enumerate(CHANNEL_NAMES)}
+    x = np.full((20, len(CHANNEL_NAMES)), np.nan)
+    x[:, idx["visits"]] = 0.0
+    x[2, idx["visits"]] = 3.0
+    x[[0, 10], idx["a1c"]] = [7.0, 9.0]
+    got = np.asarray(window_summary(x))
+    assert got.shape == (len(CHANNEL_NAMES), 4)
+    assert np.allclose(got[idx["visits"]], [3 / 20, 0.0, 3.0, 1 / 20])
+    assert np.allclose(got[idx["a1c"]], [8.0, 9.0, 9.0, 2 / 20])
+    assert np.isnan(got[idx["cgm_mean"]][:3]).all() and got[idx["cgm_mean"]][3] == 0
+    for s in _task()(_patient("P1", _record())):
+        assert np.allclose(s["summary"], window_summary(s["series"]), equal_nan=True)
+
+
 def _fake_samples(n_pat=160, seed=0):
-    from pyhealth.tasks.dka_osf_forecast import CHANNEL_NAMES
+    from pyhealth.tasks.dka_osf_forecast import CHANNEL_NAMES, window_summary
 
     rng = np.random.default_rng(seed)
     idx = {n: i for i, n in enumerate(CHANNEL_NAMES)}
@@ -128,9 +173,30 @@ def _fake_samples(n_pat=160, seed=0):
             x = np.full((30, len(CHANNEL_NAMES)), np.nan)
             x[:, idx["visits"]] = rng.random(30) < 0.1
             x[:, idx["cgm_mean"]] = rng.normal(160 + 60 * label, 20, 30)
-            out.append({"patient_id": f"p{p}", "series": x.tolist(), "label": label,
+            out.append({"patient_id": f"p{p}", "series": x.tolist(),
+                        "summary": window_summary(x), "label": label,
                         "cgm_recent": 1, "prior_dka": int(k > 0), "lead_days": 10})
     return out
+
+
+def _fake_splits(samples):
+    """``seed -> (train, val, test)`` like ``set_task(split=...)``, from samples."""
+    from pyhealth.datasets import create_sample_dataset
+    from pyhealth.tasks import DKAForecastOSF
+
+    def splits(seed):
+        pats = sorted({s["patient_id"] for s in samples})
+        np.random.default_rng(seed).shuffle(pats)
+        a, b = int(0.8 * len(pats)), int(0.9 * len(pats))
+        parts = [set(pats[:a]), set(pats[a:b]), set(pats[b:])]
+        rows = [[s for s in samples if s["patient_id"] in part] for part in parts]
+        kw = dict(input_schema=DKAForecastOSF.input_schema,
+                  output_schema=DKAForecastOSF.output_schema)
+        train = create_sample_dataset(samples=rows[0], **kw)
+        return (train, *(create_sample_dataset(
+            samples=r, input_processors=train.input_processors,
+            output_processors=train.output_processors, **kw) for r in rows[1:]))
+    return splits
 
 
 def _load_script():
@@ -151,15 +217,35 @@ class _Diag:
         yield
 
 
-def test_split_keeps_patients_together_and_data_check():
+def test_data_check_and_summaries():
     f = _load_script()
     samples = _fake_samples()
-    train, val, test = split = f.split(samples, 1)
-    ids = [{s["patient_id"] for s in part} for part in split]
-    assert not (ids[0] & ids[1] or ids[0] & ids[2] or ids[1] & ids[2])
     counts, cover = f.data_check(samples)
     assert {r["channel"] for r in cover if r["flag"] == "CHECK"} == set()
     assert any(r["item"] == "positive landmarks" for r in counts)
+    cols = f.arm_columns("history")
+    x = f.summaries(samples[:5], cols)
+    assert x.shape == (5, 4 * len(cols))
+    assert f.parse_args(["--root", "x", "--cache-dir", "y"]).num_workers == 6
+
+
+def test_keep_channels_zeroes_values_and_indicators():
+    import torch
+
+    from pyhealth.tasks.dka_osf_forecast import CHANNEL_NAMES
+
+    f = _load_script()
+    n = len(CHANNEL_NAMES)
+    cols = f.arm_columns("history")
+    batch = {"series": torch.ones(2, 5, 2 * n), "patient_id": ["a", "b"]}
+
+    class Loader(list):
+        batch_size = 2
+
+    out = list(f.KeepChannels(Loader([batch]), cols, n))[0]["series"]
+    kept = sorted(cols + [n + j for j in cols])
+    assert out[..., kept].eq(1).all() and out.sum() == 2 * 5 * len(kept)
+    assert batch["series"].eq(1).all()  # the loader's batch is not changed in place
 
 
 def test_run_end_to_end(tmp_path):
@@ -167,7 +253,8 @@ def test_run_end_to_end(tmp_path):
     args = f.parse_args(["--root", "x", "--cache-dir", "x", "--models", "logreg", "rnn",
                          "--arms", "all", "history", "--seeds", "1", "--epochs", "3",
                          "--device", "cpu"])
-    rows = f.run(_fake_samples(), args, tmp_path, str(tmp_path / "ckpt"), "t", _Diag())
+    rows = f.run(_fake_splits(_fake_samples()), args, tmp_path, str(tmp_path / "ckpt"), "t",
+                 _Diag())
     got = {(r["arm"], r["model"]): r for r in rows}
     assert set(got) == {("-", "coin_flips"), ("all", "logreg"), ("all", "rnn"),
                         ("history", "logreg"), ("history", "rnn")}
@@ -187,13 +274,110 @@ sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
 spec = importlib.util.spec_from_file_location("f", {str(EXAMPLES / "osf_dka_forecast.py")!r})
 f = importlib.util.module_from_spec(spec); spec.loader.exec_module(f)
 import torch; torch.set_num_threads(1)
-from test_osf_dka_forecast import _fake_samples, _Diag
+from test_osf_dka_forecast import _fake_samples, _fake_splits, _Diag
 args = f.parse_args(["--root", "x", "--cache-dir", "x", "--models", "xgboost", "rnn",
                      "--arms", "all", "--seeds", "1", "--epochs", "2", "--device", "cpu"])
-rows = f.run(_fake_samples(), args, None, {str(tmp_path / "ckpt")!r}, "t", _Diag())
+rows = f.run(_fake_splits(_fake_samples()), args, None, {str(tmp_path / "ckpt")!r}, "t",
+             _Diag())
 print("MODELS", sorted(r["model"] for r in rows))
 """)
     out = subprocess.run([sys.executable, str(driver)], capture_output=True, text=True,
                          timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
     assert "MODELS ['coin_flips', 'rnn', 'xgboost']" in out.stdout
+
+
+# -- the real path: an invented OSFDKADataset through set_task -------------------
+
+CONFIG = Path(__file__).resolve().parents[2] / "pyhealth/datasets/configs/osf_dka.yaml"
+N_PATIENTS = 10
+
+
+def _write_tables(root, tables):
+    """Invented CSVs for every table the task reads (most of them header-only)."""
+    import csv
+
+    import yaml
+
+    config = yaml.safe_load(CONFIG.read_text())["tables"]
+    rows = {name: [] for name in tables}
+    t0 = datetime(2023, 1, 1, 8)
+    for p in range(N_PATIENTS):
+        pid = f"F{p}"
+        rows[DX][:0] = [{"pat_mrn_id": pid, "first_dx_date": "2023-01-01",
+                         "current_icd10_list": "E10.9"},
+                        {"pat_mrn_id": pid, "first_dx_date": "2023-08-01",
+                         "current_icd10_list": "E10.9, I10"}]
+        if p % 2 == 0:  # a DKA on day 100
+            rows[DX].append({"pat_mrn_id": pid, "first_dx_date": "2023-04-11",
+                             "current_icd10_list": "E10.10"})
+        for k in range(0, 210, 30):
+            t = t0 + timedelta(days=k)
+            rows[BASE].append({"pat_mrn_id": pid, "pat_enc_csn_id": f"{pid}v{k}",
+                               "contact_date": t.strftime("%Y-%m-%d"),
+                               "enctype": "Office Visit"})
+            rows["ritm0187468_json6_labs_a1c"].append(
+                {"pat_mrn_id": pid, "a1cvalue": f"{7 + p % 3}.5",
+                 "a1cresultdt": t.strftime("%Y-%m-%dT%H:%M:%S")})
+        for h in range(24 * 10):  # ten days of hourly CGM from day 60
+            t = t0 + timedelta(days=60, hours=h)
+            rows["glooko_cgm"].append({"pat_mrn_id": pid,
+                                       "glooko_timestamp": t.strftime("%Y-%m-%d %H:%M"),
+                                       "cgm_glucose_value_mg_dl": str(120 + (h * 7) % 150)})
+    files = {}
+    for name in tables:
+        cfg = config[name]
+        spec = files.setdefault(cfg["file_path"], {"columns": [], "rows": []})
+        spec["columns"] = list(dict.fromkeys(
+            [*spec["columns"], cfg["patient_id"], *cfg["attributes"],
+             *([cfg["timestamp"]] if cfg.get("timestamp") else [])]))
+        spec["rows"] += rows[name]
+    for path, spec in files.items():
+        path = root / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=spec["columns"])
+            writer.writeheader()
+            for row in spec["rows"]:
+                writer.writerow({c: row.get(c, "") for c in spec["columns"]})
+
+
+def test_set_task_with_workers_and_patient_split(tmp_path):
+    import torch
+
+    from pyhealth.datasets import OSFDKADataset, PatientSplit
+    from pyhealth.tasks import DKAForecastOSF
+    from pyhealth.tasks.dka_osf_forecast import CHANNEL_NAMES
+
+    task = DKAForecastOSF(lookback_days=30, horizon_days=30, step_days=15,
+                          min_history_days=30, max_negatives=None)
+    root = tmp_path / "raw"
+    _write_tables(root, task.tables())
+    dataset = OSFDKADataset(root=str(root), tables=task.tables(), cache_dir=tmp_path / "cache")
+    split = PatientSplit(ratios=(0.8, 0.1, 0.1), seed=3)
+    parts = dataset.set_task(task, num_workers=2, split=split)
+    assert len(parts) == 3
+    samples = [s for part in parts for s in part]
+    pids = [{s["patient_id"] for s in part} for part in parts]
+    assert [len(p) for p in pids] == [8, 1, 1] and set.union(*pids) == {
+        f"F{p}" for p in range(N_PATIENTS)}
+    n = len(CHANNEL_NAMES)
+    for s in samples:
+        assert s["series"].shape == (30, 2 * n)
+        assert torch.isfinite(s["series"]).all()
+        assert np.asarray(s["summary"], dtype=float).shape == (n, 4)
+        assert s["cgm_recent"] in (0, 1) and s["prior_dka"] in (0, 1)
+    labels = [int(s["label"].item()) for s in samples]
+    assert 0 < sum(labels) < len(labels)
+    assert any(s["cgm_recent"] for s in samples)
+    # Same samples as calling the task in this process.
+    by_hand = [x for p in dataset.iter_patients() for x in task(p)]
+    assert len(by_hand) == len(samples)
+    assert sum(x["label"] for x in by_hand) == sum(labels)
+    # A second seed reuses the cached task output.
+    again = dataset.set_task(task, num_workers=2, split=PatientSplit((0.8, 0.1, 0.1), seed=4))
+    assert sum(len(p) for p in again) == len(samples)
+
+    f = _load_script()
+    counts, cover = f.data_check([r for part in parts for r in f.meta(part)])
+    assert {r["channel"] for r in cover} == set(CHANNEL_NAMES)

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
+import polars as pl
 import pytest
 
 from pyhealth.tasks import DKAOracleOSF
@@ -38,8 +39,16 @@ class _Patient:
         self.patient_id = patient_id
         self._events = events
 
-    def get_events(self, event_type):
-        return self._events.get(event_type, [])
+    def get_events(self, event_type, return_df=False):
+        events = self._events.get(event_type, [])
+        if not return_df:
+            return events
+        # Like Patient.get_events(return_df=True): timestamp plus
+        # "<table>/<column>" columns.
+        rows = [{"timestamp": e.timestamp,
+                  **{f"{event_type}/{k}": v for k, v in vars(e).items() if k != "timestamp"}}
+                for e in events]
+        return pl.DataFrame(rows, infer_schema_length=None, strict=False)
 
 
 T0 = datetime(2022, 3, 1)
@@ -110,18 +119,61 @@ def _script():
     return module
 
 
+def _parts(raw, streams):
+    """Train/val/test SampleDatasets (80/10/10 in order), as ``set_task`` splits them:
+    processors fitted on the training part only."""
+    from pyhealth.datasets import create_sample_dataset
+
+    n = len(raw)
+    chunks = raw[:int(0.8 * n)], raw[int(0.8 * n):int(0.9 * n)], raw[int(0.9 * n):]
+    kwargs = dict(input_schema={st: "sequence" for st in streams},
+                  output_schema={"label": "binary"}, dataset_name="osf_dka_oracle_test")
+    train = create_sample_dataset(samples=chunks[0], **kwargs)
+    return (train, *(create_sample_dataset(samples=c, input_processors=train.input_processors,
+                                           output_processors=train.output_processors, **kwargs)
+                     for c in chunks[1:]))
+
+
+class _Diag:
+    @contextlib.contextmanager
+    def stage(self, name):
+        yield
+
+
 def test_data_check_flags_a_table_only_dka_patients_have(tmp_path):
     oracle = _script()
     task = DKAOracleOSF(leak_tier=1)
     raw = [task(_patient(f"d{i}", dka=True, depression=True))[0] for i in range(15)]
     raw += [task(_patient(f"n{i}"))[0] for i in range(15)]
-    samples = oracle.coarsen(raw, STREAMS, 512)
+    raw[0]["diagnoses"].append("dx:Z999")  # one patient only: never reported
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        coverage, screen = oracle.data_check(samples, STREAMS)
+        coverage, screen = oracle.data_check(raw, STREAMS)
     row = next(r for r in coverage if r["item"] == "has:depression")
     assert row["dka_pct"] == 100 and row["no_dka_pct"] == 0
     assert "CHECK" in out.getvalue() and "LEAK?" in out.getvalue()
+    assert not any(r["token"] == "dx:Z999" for r in screen)
+    assert "dx:Z999" not in out.getvalue()
+
+
+def test_decode_recovers_tokens_label_and_passthrough_keys():
+    oracle = _script()
+    task = DKAOracleOSF(leak_tier=4)
+    raw = [task(_rich_patient(f"p{i}", dka=i % 2 == 0, cgm=i % 3 == 0))[0] for i in range(20)]
+    train, val, test = _parts(raw, task.stream_names)
+    rows = [r for part in (train, val, test) for r in oracle.decode(part, task.stream_names)]
+    by_id = {s["patient_id"]: s for s in raw}
+    assert len(rows) == 20
+    for r in rows:
+        s = by_id[r["patient_id"]]
+        assert r["label"] == s["label"] and isinstance(r["label"], int)
+        assert r["has_cgm"] == s["has_cgm"] and r["sources"] == s["sources"]
+        assert r["tokens"] == [t for t in s["tokens"] if t != CLS]  # all seen in training
+
+    # A token seen only outside training is unknown, and dropped.
+    raw[-1]["tokens"].append("dx:ONLY_IN_TEST")
+    *_, test = _parts(raw, task.stream_names)
+    assert not any("dx:ONLY_IN_TEST" in r["tokens"] for r in oracle.decode(test, ("tokens",)))
 
 
 @pytest.mark.parametrize("models", [["logreg", "transformer"]])
@@ -131,7 +183,7 @@ def test_run_tier_end_to_end(tmp_path, models):
     raw = []
     for i in range(120):
         label = int(i % 3 == 0)
-        s = {"patient_id": f"p{i}", "label": label}
+        s = {"patient_id": f"p{i}", "label": label, "has_cgm": i % 2, "sources": []}
         for st in STREAMS:
             pool = [f"{st}:t{k}" for k in range(6)]
             toks = list(rng.choice(pool, size=3, replace=False))
@@ -139,24 +191,25 @@ def test_run_tier_end_to_end(tmp_path, models):
                 toks.append("a1c_max:9-10")  # signal
             s[st] = [CLS] + toks
         raw.append(s)
+    for s in [s for s in raw[:90] if s["label"]][:5]:
+        s["labs"].append("labs:rare_signal")  # 5 training patients: never written
 
-    class _Diag:
-        @contextlib.contextmanager
-        def stage(self, name):
-            yield
-
-    args = Namespace(count_only=False, seed=42, models=models, max_tokens=512, epochs=3,
+    args = Namespace(count_only=False, seed=42, models=models, epochs=3,
                      patience=None, lr=1e-2, batch_size=16, device="cpu")
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        rows = oracle.run_tier(2, raw, args, STREAMS, tmp_path, str(tmp_path / "ckpt"),
-                               "test", _Diag())
+        rows = oracle.run_tier(2, _parts(raw, STREAMS), args, STREAMS, tmp_path,
+                               str(tmp_path / "ckpt"), "test", _Diag())
     text = out.getvalue()
     assert [r["model"] for r in rows] == ["coin_flips", *models]
     assert "coin flips" in text and "Chefer relevance" in text
     assert (tmp_path / "tier2" / "chefer_tokens.csv").exists()
     logreg = next(r for r in rows if r["model"] == "logreg")
     assert logreg["roc_auc"] > 0.9  # the planted token is found
+    assert "a1c_max:9-10" in (tmp_path / "tier2" / "logreg_tokens.csv").read_text()
+    for path in (tmp_path / "tier2").glob("*.csv"):
+        assert "rare_signal" not in path.read_text(), path.name
+    assert "rare_signal" not in text
 
 
 def test_all_models_in_script_import_order(tmp_path):
@@ -175,6 +228,7 @@ import torch; torch.set_num_threads(1)
 import contextlib, numpy as np
 from argparse import Namespace
 from pyhealth.tasks.dka_osf_oracle import STREAMS, CLS
+from pyhealth.datasets import create_sample_dataset
 rng = np.random.default_rng(0)
 raw = []
 for i in range(120):
@@ -188,9 +242,14 @@ class D:
     @contextlib.contextmanager
     def stage(self, n):
         yield
+kw = dict(input_schema={{st: "sequence" for st in STREAMS}}, output_schema={{"label": "binary"}})
+train = create_sample_dataset(samples=raw[:96], **kw)
+parts = (train, *(create_sample_dataset(samples=c, input_processors=train.input_processors,
+                                        output_processors=train.output_processors, **kw)
+                  for c in (raw[96:108], raw[108:])))
 args = Namespace(count_only=False, seed=42, models=["logreg", "xgboost", "transformer"],
-                 max_tokens=512, epochs=2, patience=None, lr=1e-2, batch_size=16, device="cpu")
-rows = o.run_tier(1, raw, args, STREAMS, __import__("pathlib").Path({str(tmp_path)!r}),
+                 epochs=2, patience=None, lr=1e-2, batch_size=16, device="cpu")
+rows = o.run_tier(1, parts, args, STREAMS, __import__("pathlib").Path({str(tmp_path)!r}),
                   {str(tmp_path / "ckpt")!r}, "t", D())
 print("MODELS", [r["model"] for r in rows])
 ''')
@@ -253,7 +312,7 @@ def test_tier5_keeps_only_cgm_patients():
 def test_token_stream():
     from pyhealth.tasks.dka_osf_oracle import episode_med, token_stream, visit_types
 
-    assert token_stream("dx:E109") == "diagnoses" and token_stream("dxcat:E11") == "diagnoses"
+    assert token_stream("dx:E109") == "diagnoses"
     assert token_stream("a1c_max:9-10") == "labs" and token_stream("cgm_cv:0.3-0.36") == "cgm"
     assert token_stream("mychart:mychartpt=0") == "flags"
     assert token_stream("insulin_daily:40-60") == "pump"
@@ -272,17 +331,10 @@ def test_tier4_run_with_presence_baseline_and_attribution(tmp_path):
         dka = i % 3 == 0
         raw += task(_rich_patient(f"p{i}", dka=dka, cgm=(i % 2 == 0)))
     args = Namespace(count_only=False, seed=1, models=["presence", "logreg", "transformer"],
-                     max_tokens=512, epochs=2, patience=None, lr=1e-2, batch_size=16,
-                     device="cpu")
-
-    class Diag:
-        @contextlib.contextmanager
-        def stage(self, name):
-            yield
-
+                     epochs=2, patience=None, lr=1e-2, batch_size=16, device="cpu")
     with contextlib.redirect_stdout(io.StringIO()):
-        rows = oracle.run_tier(4, raw, args, task.stream_names, tmp_path, str(tmp_path / "c"),
-                               "t", Diag())
+        rows = oracle.run_tier(4, _parts(raw, task.stream_names), args, task.stream_names,
+                               tmp_path, str(tmp_path / "c"), "t", _Diag())
     assert [r["model"] for r in rows] == ["coin_flips", "presence", "logreg", "transformer"]
     assert all("auc_cgm_users" in r and "auc_no_cgm" in r for r in rows)
     assert (tmp_path / "tier4" / "presence_sources.csv").exists()
@@ -290,3 +342,127 @@ def test_tier4_run_with_presence_baseline_and_attribution(tmp_path):
     assert "a1c_max" in chefer and ",labs," in chefer  # flat tokens labelled by source
     coverage = (tmp_path / "tier4" / "coverage.csv").read_text()
     assert "tokens from labs" in coverage and "source: cgm" in coverage
+
+
+def test_max_tokens_cuts_each_input():
+    full = DKAOracleOSF(leak_tier=4)(_rich_patient("a", dka=True))[0]["tokens"]
+    cut = DKAOracleOSF(leak_tier=4, max_tokens=3)(_rich_patient("a", dka=True))[0]["tokens"]
+    assert len(full) > 3 and cut == full[:3]
+
+
+# -- the real path: OSFDKADataset.set_task with a patient split ----------------
+
+CONFIG = Path(__file__).resolve().parents[2] / "pyhealth/datasets/configs/osf_dka.yaml"
+
+
+@pytest.fixture(scope="module")
+def oracle_root(tmp_path_factory) -> Path:
+    """Invented OSF tables for 24 patients: half with DKA, a third with CGM."""
+    import csv
+
+    import yaml
+
+    root = tmp_path_factory.mktemp("osf_oracle")
+    tables = yaml.safe_load(CONFIG.read_text())["tables"]
+
+    def write(name, rows):
+        cfg = tables[name]
+        columns = list(dict.fromkeys([cfg["patient_id"], *cfg["attributes"]]))
+        if cfg.get("timestamp"):
+            columns = list(dict.fromkeys([*columns, cfg["timestamp"]]))
+        path = root / cfg["file_path"]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=columns)
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({col: row.get(col, "") for col in columns})
+
+    dx, base, meds, cgm, dexcom = [], [], [], [], []
+    for i in range(24):
+        pid = f"Q{i:02d}"
+        dx.append({"pat_mrn_id": pid, "first_dx_date": "2023-01-01",
+                   "current_icd10_list": "E10.9, I10" if i % 2 else "E11.9"})
+        if i % 2 == 0:
+            dx.append({"pat_mrn_id": pid, "first_dx_date": "2023-06-01",
+                       "current_icd10_list": "E10.10"})
+        base.append({"pat_mrn_id": pid, "pat_enc_csn_id": str(i), "contact_date": "2023-01-01",
+                     "enctype": "Office Visit", "gender": "F", "zipcode": "61701"})
+        meds.append({"pat_mrn_id": pid, "name": "INSULIN LISPRO 100 UNIT/ML",
+                     "order_route": "Subcutaneous"})
+        if i % 3 == 0:
+            for k in range(60):  # two days of 5-minute readings, some repeated
+                minute = 5 * (k % 50)
+                day = 1 + k // 30
+                cgm.append({"pat_mrn_id": pid,
+                            "glooko_timestamp": f"2023-02-0{day} {minute // 60:02d}:{minute % 60:02d}",
+                            "cgm_glucose_value_mg_dl": str(60 + 7 * k + 10 * i)})
+            dexcom.append({"pat_mrn_id": pid, "event_time": "2023-02-01T00:00:30",
+                           "event_kind": "EGV", "glucose_mg_dl": "High"})
+            dexcom.append({"pat_mrn_id": pid, "event_time": "2023-02-03T08:00:00",
+                           "event_kind": "Calibration", "glucose_mg_dl": "99"})
+    for name in DKAOracleOSF.tables():  # every table the task reads, mostly empty
+        if not name.startswith("ritm0187468_json6_labs"):
+            write(name, [])
+    write("ritm0187468_json6_labs",
+          [{"pat_mrn_id": f"Q{i:02d}", "a1cvalue": str(7 + i % 5),
+            "a1cresultdt": "2023-03-01T08:00:00"} for i in range(24)])
+    write("ritm0187468_json3a_dx_hx_revised", dx)
+    write("ritm0187468_json7_basepop_with_race_eth", base)
+    write("ritm0187468_json5a_meds_revised", meds)
+    write("glooko_cgm", cgm)
+    write("dexcom_events", dexcom)
+    return root
+
+
+def _old_cgm_tokens(task, readings):
+    """The CGM tokens as computed before ``cgm_frame``, from ``cgm_readings``."""
+    from pyhealth.tasks.dka_osf_oracle import band, count_band
+
+    if not readings:
+        return ["cgm:none"]
+    v = np.array([r for _, r in readings], dtype=float)
+    days = len({(t.year, t.month, t.day) for t, _ in readings})
+    cv = float(v.std() / v.mean()) if v.mean() > 0 else 0.0
+    return task._counts([
+        "cgm:yes", f"n_cgm_days:{count_band(days)}",
+        f"cgm_mean:{band(float(v.mean()), (140, 155, 180, 210, 240))}",
+        f"cgm_above250:{band(float((v > 250).mean()), (0.05, 0.10, 0.25, 0.50))}",
+        f"cgm_below70:{band(float((v < 70).mean()), (0.01, 0.04, 0.10))}",
+        f"cgm_cv:{band(cv, (0.30, 0.36, 0.45))}"])
+
+
+def test_set_task_with_split_and_workers(oracle_root, tmp_path):
+    from pyhealth.datasets import OSFDKADataset, PatientSplit
+    from pyhealth.tasks.dka_osf import cgm_readings
+
+    task = DKAOracleOSF(leak_tier=4)
+    dataset = OSFDKADataset(root=str(oracle_root), tables=task.tables(), cache_dir=tmp_path)
+
+    # cgm_frame on real patients gives the tokens cgm_readings gave.
+    for pid in ("Q00", "Q01", "Q03", "Q09"):
+        patient = dataset.get_patient(pid)
+        for tier in (1, 3):
+            t = DKAOracleOSF(leak_tier=tier)
+            assert t._cgm_tokens(patient) == _old_cgm_tokens(t, cgm_readings(patient))
+
+    parts = dataset.set_task(task, num_workers=2,
+                             split=PatientSplit(ratios=(0.8, 0.1, 0.1), seed=0))
+    assert len(parts) == 3 and sum(len(p) for p in parts) == 24
+    oracle = _script()
+    rows = [r for p in parts for r in oracle.decode(p, task.stream_names)]
+    assert sorted(r["patient_id"] for r in rows) == [f"Q{i:02d}" for i in range(24)]
+    for r in rows:
+        i = int(r["patient_id"][1:])
+        assert r["label"] == int(i % 2 == 0)
+        assert r["has_cgm"] == int(i % 3 == 0)
+        assert ("cgm" in r["sources"]) == (i % 3 == 0) and "medications" in r["sources"]
+        assert "med:insulin_lispro" in r["tokens"]
+        assert any(t.startswith("a1c_max:") for t in r["tokens"])
+        assert any(t.startswith("cgm_mean:") for t in r["tokens"]) == (i % 3 == 0)
+    raw = next(iter(parts[0]))
+    assert {"tokens", "has_cgm", "sources", "label", "patient_id"} <= set(raw)
+
+    tier5 = dataset.set_task(DKAOracleOSF(leak_tier=5), num_workers=2,
+                             split=PatientSplit(ratios=(0.8, 0.1, 0.1), seed=0))
+    assert sum(len(p) for p in tier5) == 8

@@ -31,6 +31,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
+import polars as pl
 
 from .base_task import BaseTask
 from .dka_osf import (
@@ -41,7 +42,7 @@ from .dka_osf import (
     GLOOKO_CGM_TABLE,
     PH_TABLE,
     SOCIAL_TABLE,
-    cgm_readings,
+    cgm_frame,
     dka_times,
     event_time,
     is_dka_code,
@@ -138,7 +139,7 @@ def visit_types(value: Any) -> List[str]:
 
 #: Token prefixes of each stream, to label tokens of the flat tier-4 input.
 _SOURCE_PREFIXES = (
-    ("diagnoses", ("dx:", "dxcat:")),
+    ("diagnoses", ("dx:",)),
     ("medications", ("med:", "med_class:")),
     ("labs", ("a1c_", "cpep_", "ph_", "n_a1c", "n_cpep", "n_ph")),
     ("encounters", ("enc:", "n_enc", "n_inpatient", "record_years")),
@@ -212,6 +213,8 @@ class DKAOracleOSF(BaseTask):
     Args:
         leak_tier: 1 to 5 (see the module docstring).
         episode_days: Rows this close to a DKA are removed in tiers 2+.
+        max_tokens: Longest input sequence kept, ``[cls]`` included; longer
+            ones are cut at the end. None keeps every token.
 
     Examples:
         >>> from pyhealth.tasks import DKAOracleOSF
@@ -223,11 +226,13 @@ class DKAOracleOSF(BaseTask):
 
     task_name: str = "DKAOracleOSF"
 
-    def __init__(self, leak_tier: int = 1, episode_days: int = 7) -> None:
+    def __init__(self, leak_tier: int = 1, episode_days: int = 7,
+                 max_tokens: Optional[int] = None) -> None:
         if leak_tier not in (1, 2, 3, 4, 5):
             raise ValueError("leak_tier must be 1, 2, 3, 4 or 5")
         self.leak_tier = leak_tier
         self.episode = timedelta(days=episode_days)
+        self.max_tokens = max_tokens
         self.input_schema: Dict[str, Any] = {s: "sequence" for s in self.stream_names}
         self.output_schema: Dict[str, Any] = {"label": "binary"}
         super().__init__()
@@ -285,9 +290,14 @@ class DKAOracleOSF(BaseTask):
 
     # -- streams ------------------------------------------------------------
 
-    def streams(self, patient: Any,
-                readings: Optional[List[Tuple[datetime, float]]] = None) -> Dict[str, List[str]]:
-        """The patient's token streams, without CLS or padding."""
+    def streams(self, patient: Any, cgm: Optional["pl.DataFrame"] = None) -> Dict[str, List[str]]:
+        """The patient's token streams, without CLS or padding.
+
+        Args:
+            patient: A :class:`~pyhealth.data.Patient`.
+            cgm: The patient's :func:`~pyhealth.tasks.dka_osf.cgm_frame`, if
+                already computed.
+        """
         dkas = dka_times(patient)
         base = patient.get_events(event_type=BASEPOP_TABLE)
         near_csns = set()
@@ -387,7 +397,7 @@ class DKAOracleOSF(BaseTask):
                     word(getattr(e, c, None)) for e in events) if w]
         s["flags"] = flags
 
-        s["cgm"] = self._cgm_tokens(patient, readings)
+        s["cgm"] = self._cgm_tokens(patient, cgm)
         s["pump"] = self._counts(self._pump_tokens(patient))
         if self.leak_tier >= 4:
             for name in STATIC_STREAMS:
@@ -414,13 +424,12 @@ class DKAOracleOSF(BaseTask):
                 out.append(name)
         return out
 
-    def _cgm_tokens(self, patient: Any,
-                    readings: Optional[List[Tuple[datetime, float]]] = None) -> List[str]:
-        readings = cgm_readings(patient) if readings is None else readings
-        if not readings:
+    def _cgm_tokens(self, patient: Any, cgm: Optional["pl.DataFrame"] = None) -> List[str]:
+        cgm = cgm_frame(patient) if cgm is None else cgm
+        if cgm.height == 0:
             return ["cgm:none"]
-        v = np.array([r for _, r in readings], dtype=float)
-        days = len({(t.year, t.month, t.day) for t, _ in readings})
+        v = cgm["value"].to_numpy().astype(float)
+        days = cgm["timestamp"].dt.date().n_unique()
         cv = float(v.std() / v.mean()) if v.mean() > 0 else 0.0
         return self._counts([
             "cgm:yes",
@@ -467,11 +476,12 @@ class DKAOracleOSF(BaseTask):
         """
         from .dka_osf import dka_label
 
-        readings = cgm_readings(patient)
-        if self.leak_tier == 5 and not readings:
+        cgm = cgm_frame(patient)
+        has_cgm = cgm.height > 0
+        if self.leak_tier == 5 and not has_cgm:
             return []
         sample: Dict[str, Any] = {"patient_id": patient.patient_id}
-        streams = self.streams(patient, readings)
+        streams = self.streams(patient, cgm)
         if self.leak_tier >= 4:
             # One flat set: a source the patient lacks adds nothing, no [none].
             sample[FLAT_STREAM] = [CLS] + list(dict.fromkeys(
@@ -479,7 +489,10 @@ class DKAOracleOSF(BaseTask):
         else:
             for name, tokens in streams.items():
                 sample[name] = [CLS] + (tokens or [NONE])
+        if self.max_tokens is not None:
+            for name in self.stream_names:
+                sample[name] = sample[name][:self.max_tokens]
         sample["label"] = dka_label(patient)
-        sample["has_cgm"] = int(bool(readings))
-        sample["sources"] = self.sources(patient, bool(readings))
+        sample["has_cgm"] = int(has_cgm)
+        sample["sources"] = self.sources(patient, has_cgm)
         return [sample]

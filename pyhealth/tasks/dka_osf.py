@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any, ClassVar, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
+import polars as pl
 
 from .base_task import BaseTask
 
@@ -878,8 +879,6 @@ def summarize_cohort(samples: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
 
 def _cgm_expr(column: str) -> "pl.Expr":
     """A CGM cell as mg/dL in Polars, as :func:`cgm_value` reads it."""
-    import polars as pl
-
     text = pl.col(column).cast(pl.String).str.strip_chars()
     lower = text.str.to_lowercase()
     number = text.str.strip_chars_start("<>=").str.strip_chars().cast(pl.Float64, strict=False)
@@ -898,22 +897,11 @@ def cgm_frame(patient: Any) -> "pl.DataFrame":
     Glooko CGM rows, one per minute and value, ``Low``/``High`` as 40/400),
     sorted by time, but computed on the patient's tables in Polars instead
     of building an event object per reading, which matters with years of
-    5-minute readings. Patient objects without DataFrame access fall back to
-    :func:`cgm_readings`.
+    5-minute readings.
     """
-    import polars as pl
-
     empty = pl.DataFrame(schema={"timestamp": pl.Datetime("ms"), "value": pl.Float64})
-    try:
-        dexcom = patient.get_events(event_type=DEXCOM_TABLE, return_df=True)
-        glooko = patient.get_events(event_type=GLOOKO_CGM_TABLE, return_df=True)
-    except TypeError:  # a patient object without DataFrame access
-        readings = cgm_readings(patient)
-        if not readings:
-            return empty
-        return pl.DataFrame({"timestamp": [t for t, _ in readings],
-                             "value": [float(v) for _, v in readings]},
-                            schema={"timestamp": pl.Datetime("ms"), "value": pl.Float64})
+    dexcom = patient.get_events(event_type=DEXCOM_TABLE, return_df=True)
+    glooko = patient.get_events(event_type=GLOOKO_CGM_TABLE, return_df=True)
     frames = []
     kind, glucose = f"{DEXCOM_TABLE}/event_kind", f"{DEXCOM_TABLE}/glucose_mg_dl"
     if dexcom.height and kind in dexcom.columns and glucose in dexcom.columns:
@@ -949,8 +937,6 @@ def binned_cgm(
     """
     if timedelta(days=1) % resolution:
         raise ValueError("resolution must divide a day")
-    import polars as pl
-
     frame = cgm_frame(patient)
     if not frame.height:
         return [], np.array([])

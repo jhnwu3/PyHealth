@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+import polars as pl
 import pytest
 import yaml
 
@@ -234,8 +235,16 @@ class _Patient:
         self.patient_id = patient_id
         self.events = events
 
-    def get_events(self, event_type):
-        return self.events.get(event_type, [])
+    def get_events(self, event_type, return_df=False):
+        events = self.events.get(event_type, [])
+        if not return_df:
+            return events
+        # Like Patient.get_events(return_df=True): timestamp plus
+        # "<table>/<column>" columns.
+        rows = [{"timestamp": e.timestamp,
+                  **{f"{event_type}/{k}": v for k, v in vars(e).items() if k != "timestamp"}}
+                for e in events]
+        return pl.DataFrame(rows, infer_schema_length=None, strict=False)
 
 
 class TestGlucoseFeatures:
@@ -418,7 +427,6 @@ class TestDKACohort:
 @pytest.fixture(scope="module")
 def glucose_root(tmp_path_factory) -> Path:
     """Invented OSF tables plus prepared glucose tables, 40 days of hourly CGM."""
-    from datetime import timedelta
 
     root = tmp_path_factory.mktemp("osf_glucose")
     tables = yaml.safe_load(CONFIG.read_text())["tables"]

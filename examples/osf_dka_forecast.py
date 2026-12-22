@@ -6,18 +6,27 @@ lab, visit, medication, diagnosis and past-DKA series, and predict any DKA
 in the next ``--horizon-days``. No static fields. Only data before the
 landmark is used.
 
+Samples come from ``dataset.set_task(DKAForecastOSF(...), num_workers=...,
+split=PatientSplit(ratios=(0.8, 0.1, 0.1), seed=seed))`` per seed. The task
+runs once, in ``--num-workers`` processes, and its output is cached in
+``--cache-dir`` (keyed by the task settings), so later seeds and later runs
+only redo the split and the z-scoring, which is fitted on the training
+patients only.
+
 Models: L1 logistic regression and XGBoost on window summaries of each
-channel, and a small PyHealth RNN (16 units) on the daily series. Channel
-arms show where the signal is:
+channel (the task's ``summary`` field), and a small PyHealth RNN (16 units)
+on the processed daily series. Channel arms show where the signal is; the
+RNN sees an arm's channels only, the others (values and missing indicators)
+being zeroed:
 
 - ``all``: every channel.
 - ``ehr``: labs, visits, medications, diagnoses and DKA history.
 - ``device``: CGM, fingersticks, insulin, carbs and pump alarms.
 - ``history``: past DKA and last A1C only, the baseline to beat.
 
-Splits are by patient, repeated over ``--seeds``. Test ROC-AUC has a 95%
-interval from a bootstrap over test patients (landmarks of one patient move
-together), next to coin flips on the same landmarks. Subgroups: landmarks
+Splits are by patient (not stratified by outcome), repeated over
+``--seeds``. Test ROC-AUC has a 95% interval from a bootstrap over test
+patients (landmarks of one patient move together), next to coin flips on the same landmarks. Subgroups: landmarks
 with CGM in the last 14 days, and landmarks before any DKA (first-episode
 forecasting).
 
@@ -26,13 +35,16 @@ names a patient or a date. Run it on the protected machine::
 
     python examples/osf_dka_forecast.py --root $PHI/raw/osf_csv \\
         --cache-dir $PHI/cache --derived-dir $PHI/derived \\
-        --log-dir $PHI/logs --count-only
+        --log-dir $PHI/logs --num-workers 6 --count-only
+
+Drop ``--count-only`` to train and score. ``--rebuild`` redoes the dataset
+preparation; to rerun the task after changing it, use a new ``--cache-dir``
+or clear the task cache.
 """
 
 import argparse
 import csv
 import sys
-import time
 import warnings
 from pathlib import Path
 
@@ -90,23 +102,38 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--device", default="auto")
     p.add_argument("--dev", action="store_true", help="PyHealth dev mode (few patients).")
     p.add_argument("--rebuild", action="store_true")
-    p.add_argument("--num-workers", type=int, default=1)
+    p.add_argument("--num-workers", type=int, default=6,
+                   help="Processes for loading the tables and running the task.")
     return p.parse_args(argv)
 
 
 # -- data ---------------------------------------------------------------------
 
-def collect(patients, task) -> list:
-    samples, start = [], time.monotonic()
-    for i, patient in enumerate(patients, 1):
-        samples.extend(task(patient))
-        if i % 250 == 0:
-            print(f"  {i} patients, {len(samples)} landmarks "
-                  f"({time.monotonic() - start:.0f}s)", flush=True)
-    return samples
+def make_splits(dataset, task, num_workers: int):
+    """``seed -> (train, val, test)`` SampleDatasets, split 80/10/10 by patient.
+
+    ``set_task`` runs the task once (``num_workers`` processes, 128 patients
+    per scan of the event table) and caches its output; later seeds reuse
+    that cache and only redo the split and processing. The z-score of
+    ``series`` is fitted on the training patients only.
+    """
+    from pyhealth.datasets import PatientSplit
+
+    def splits(seed: int) -> tuple:
+        return dataset.set_task(task, num_workers=num_workers,
+                                split=PatientSplit(ratios=(0.8, 0.1, 0.1), seed=seed))
+    return splits
+
+
+def meta(ds) -> list:
+    """The non-series fields of each sample, in dataset order."""
+    return [{"patient_id": s["patient_id"], "label": int(np.asarray(s["label"]).reshape(-1)[0]),
+             "summary": s["summary"], "cgm_recent": int(s["cgm_recent"]),
+             "prior_dka": int(s["prior_dka"])} for s in ds]
 
 
 def arm_columns(arm: str) -> list:
+    """Indices into CHANNELS of the channels an arm keeps."""
     from pyhealth.tasks.dka_osf_forecast import CHANNELS, DEVICE_GROUPS, EHR_GROUPS
 
     groups = {"all": DEVICE_GROUPS + EHR_GROUPS, "ehr": EHR_GROUPS,
@@ -115,8 +142,11 @@ def arm_columns(arm: str) -> list:
 
 
 def data_check(samples: list) -> tuple:
-    """Landmark counts and channel coverage by label (aggregates only)."""
-    from pyhealth.tasks.dka_osf_forecast import CHANNELS
+    """Landmark counts and channel coverage by label (aggregates only).
+
+    ``samples`` are :func:`meta` rows (or raw task samples with ``summary``).
+    """
+    from pyhealth.tasks.dka_osf_forecast import CHANNELS, SUMMARY_NAMES
 
     y = np.array([s["label"] for s in samples])
     pats = {s["patient_id"] for s in samples}
@@ -141,17 +171,17 @@ def data_check(samples: list) -> tuple:
         shown = small(n, 10**9)
         print(f"  {name:<62}{shown:>8}")
         rows.append({"item": name, "count": shown})
-    x = np.array([s["series"] for s in samples], dtype=np.float64)
     cover = []
-    for j, (name, group, default) in enumerate(CHANNELS):
-        col = x[:, :, j]
-        seen = ~np.isnan(col) if np.isnan(default) else (col != 0)
-        any_seen = seen.any(axis=1)
-        p1 = any_seen[y == 1].mean() * 100 if y.any() else 0.0
-        p0 = any_seen[y == 0].mean() * 100 if (y == 0).any() else 0.0
-        cover.append({"channel": name, "group": group, "pos_pct": round(p1),
-                      "neg_pct": round(p0), "gap": round(p1 - p0),
-                      "flag": "CHECK" if abs(p1 - p0) >= 30 else ""})
+    if samples:
+        share = np.array([s["summary"] for s in samples], dtype=np.float64)[
+            :, :, SUMMARY_NAMES.index("share_observed")]
+        for j, (name, group, _) in enumerate(CHANNELS):
+            any_seen = share[:, j] > 0
+            p1 = any_seen[y == 1].mean() * 100 if y.any() else 0.0
+            p0 = any_seen[y == 0].mean() * 100 if (y == 0).any() else 0.0
+            cover.append({"channel": name, "group": group, "pos_pct": round(p1),
+                          "neg_pct": round(p0), "gap": round(p1 - p0),
+                          "flag": "CHECK" if abs(p1 - p0) >= 30 else ""})
     print("  Channel coverage (share of landmarks with any value in the look-back):")
     for r in cover:
         print(f"    {r['channel']:<20}{r['pos_pct']:>4}% DKA ahead  {r['neg_pct']:>4}% none"
@@ -159,39 +189,14 @@ def data_check(samples: list) -> tuple:
     return rows, cover
 
 
-def split(samples: list, seed: int) -> tuple:
-    """80/10/10 by patient, stratified by whether a patient has a positive."""
-    rng = np.random.default_rng(seed)
-    pats = sorted({s["patient_id"] for s in samples})
-    pos = {s["patient_id"] for s in samples if s["label"]}
-    parts = (set(), set(), set())
-    for group in ([p for p in pats if p in pos], [p for p in pats if p not in pos]):
-        group = list(group)
-        rng.shuffle(group)
-        a, b = int(0.8 * len(group)), int(0.9 * len(group))
-        for part, chunk in zip(parts, (group[:a], group[a:b], group[b:])):
-            part.update(chunk)
-    return tuple([s for s in samples if s["patient_id"] in p] for p in parts)
-
-
 def summaries(rows: list, cols: list) -> np.ndarray:
-    """Per channel: window mean, last-14-day mean, last value, share of days seen."""
-    from pyhealth.tasks.dka_osf_forecast import CHANNELS
+    """Per kept channel: window mean, last-14-day mean, last value, share of days seen.
 
-    x = np.array([s["series"] for s in rows], dtype=np.float64)[:, :, cols]
-    feats = []
-    for k, j in enumerate(cols):
-        col = x[:, :, k]
-        seen = ~np.isnan(col) if np.isnan(CHANNELS[j][2]) else (col != 0)
-        with np.errstate(all="ignore"), warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN windows
-            feats.append(np.nanmean(col, axis=1))
-            feats.append(np.nanmean(col[:, -14:], axis=1))
-            idx = np.where(seen.any(axis=1), col.shape[1] - 1 - np.argmax(seen[:, ::-1], axis=1), 0)
-            last = col[np.arange(len(col)), idx]
-            feats.append(np.where(seen.any(axis=1), last, np.nan))
-            feats.append(seen.mean(axis=1))
-    return np.column_stack(feats)
+    Reads each sample's ``summary`` (see ``window_summary`` in the task);
+    columns are grouped by channel, in that order.
+    """
+    x = np.array([s["summary"] for s in rows], dtype=np.float64)[:, cols, :]
+    return x.reshape(len(rows), -1)
 
 
 # -- scoring --------------------------------------------------------------------
@@ -284,36 +289,60 @@ def tabular(name, train, val, test, cols, seed):
     return model.predict_proba(xte)[:, 1]
 
 
-def rnn(train, val, test, cols, args, device, out_dir, run_id):
-    from pyhealth.datasets import create_sample_dataset, get_dataloader
+class KeepChannels:
+    """A data loader whose ``series`` batches show only some channels.
+
+    The processed ``series`` is ``lookback x 2C``: C z-scored channels (NaN
+    as 0), then C missing indicators in the same order (``TensorProcessor``
+    with ``missing_indicators``). For every channel not in ``cols`` both its
+    value column and its indicator column are set to 0, so a model trained
+    on the full-width tensor gets no information from the dropped channels.
+    """
+
+    def __init__(self, loader, cols: list, n_channels: int) -> None:
+        self.loader = loader
+        self.batch_size = loader.batch_size
+        drop = [j for j in range(n_channels) if j not in set(cols)]
+        self.drop = drop + [n_channels + j for j in drop]
+
+    def __len__(self) -> int:
+        return len(self.loader)
+
+    def __iter__(self):
+        for batch in self.loader:
+            if self.drop:
+                x = batch["series"].clone()
+                x[..., self.drop] = 0.0
+                batch = {**batch, "series": x}
+            yield batch
+
+
+def rnn(train, val, test, test_rows, cols, args, device, out_dir, run_id):
+    """A PyHealth RNN on the split SampleDatasets, the arm's channels only."""
+    from pyhealth.datasets import get_dataloader
     from pyhealth.models import RNN
-    from pyhealth.tasks.dka_osf_forecast import DKAForecastOSF
+    from pyhealth.tasks.dka_osf_forecast import CHANNELS
     from pyhealth.trainer import Trainer
 
-    def rows(rs):
-        return [{"patient_id": s["patient_id"], "label": s["label"],
-                 "series": np.asarray(s["series"])[:, cols].tolist()} for s in rs]
+    n = len(CHANNELS)
+    width = train.input_processors["series"].size()
+    if width != 2 * n:
+        raise RuntimeError(f"processed series has {width} columns, expected {2 * n}")
 
-    def ds(rs, fitted=None):
-        return create_sample_dataset(
-            samples=rows(rs), input_schema=DKAForecastOSF.input_schema,
-            output_schema={"label": "binary"}, dataset_name="osf_dka_forecast",
-            input_processors=fitted.input_processors if fitted else None,
-            output_processors=fitted.output_processors if fitted else None)
+    def loader(ds, shuffle):
+        return KeepChannels(get_dataloader(ds, batch_size=args.batch_size, shuffle=shuffle),
+                            cols, n)
 
-    tr = ds(train)
-    va, te = ds(val, tr), ds(test, tr)
-    model = RNN(dataset=tr, embedding_dim=16, hidden_dim=16, dropout=0.3)
+    model = RNN(dataset=train, embedding_dim=16, hidden_dim=16, dropout=0.3)
     trainer = Trainer(model=model, device=device, output_path=out_dir, exp_name=run_id,
                       metrics=["roc_auc", "pr_auc"])
-    trainer.train(train_dataloader=get_dataloader(tr, batch_size=args.batch_size, shuffle=True),
-                  val_dataloader=get_dataloader(va, batch_size=args.batch_size, shuffle=False),
+    trainer.train(train_dataloader=loader(train, True), val_dataloader=loader(val, False),
                   epochs=args.epochs, monitor="roc_auc", optimizer_params={"lr": args.lr},
                   patience=args.patience)
     # Score in test order: the loader keeps sample order when not shuffled.
-    y_true, prob, _ = trainer.inference(
-        get_dataloader(te, batch_size=args.batch_size, shuffle=False))
-    if not np.array_equal(np.asarray(y_true).reshape(-1), [s["label"] for s in test]):
+    y_true, prob, _, pids = trainer.inference(loader(test, False), return_patient_ids=True)
+    if (not np.array_equal(np.asarray(y_true).reshape(-1), [s["label"] for s in test_rows])
+            or list(pids) != [s["patient_id"] for s in test_rows]):
         raise RuntimeError("RNN test predictions came back in a different order")
     return np.asarray(prob).reshape(-1)
 
@@ -328,8 +357,12 @@ def write(path: Path, rows: list) -> None:
         w.writerows(rows)
 
 
-def run(samples, args, out_root, ckpt_dir, run_id, diag) -> list:
-    """Every seed x arm x model, scored against coin flips."""
+def run(splits, args, out_root, ckpt_dir, run_id, diag) -> list:
+    """Every seed x arm x model, scored against coin flips.
+
+    ``splits(seed)`` returns the ``(train, val, test)`` SampleDatasets (see
+    :func:`make_splits`).
+    """
     results = []
     device = args.device
     if "rnn" in args.models and device == "auto":
@@ -338,13 +371,15 @@ def run(samples, args, out_root, ckpt_dir, run_id, diag) -> list:
         device = "cuda:0" if torch.cuda.is_available() else (
             "mps" if torch.backends.mps.is_available() else "cpu")
     for seed in args.seeds:
-        train, val, test = split(samples, seed)
-        y = np.array([s["label"] for s in test])
-        pid = [s["patient_id"] for s in test]
-        n_pos_pat = len({s["patient_id"] for s in test if s["label"]})
+        with diag.stage(f"seed {seed} split"):
+            train, val, test = splits(seed)
+            rows = {"train": meta(train), "val": meta(val), "test": meta(test)}
+        y = np.array([s["label"] for s in rows["test"]])
+        pid = [s["patient_id"] for s in rows["test"]]
+        n_pos_pat = len({s["patient_id"] for s in rows["test"] if s["label"]})
         print("-" * 70)
-        print(f"Seed {seed}: {len({s['patient_id'] for s in train})} / "
-              f"{len({s['patient_id'] for s in val})} / {len(set(pid))} patients; test "
+        print(f"Seed {seed}: {len({s['patient_id'] for s in rows['train']})} / "
+              f"{len({s['patient_id'] for s in rows['val']})} / {len(set(pid))} patients; test "
               f"landmarks {len(y)}, positive {small(int(y.sum()), len(y))} from "
               f"{small(n_pos_pat, len(set(pid)))} patients")
         coin = coin_flips(y, seed=seed)
@@ -355,17 +390,18 @@ def run(samples, args, out_root, ckpt_dir, run_id, diag) -> list:
                 "test_positive_patients": small(n_pos_pat, len(set(pid)))}
         results.append({**base, "arm": "-", "model": "coin_flips",
                         **{k: round(float(v), 4) for k, v in coin.items()}})
-        cgm = [s["cgm_recent"] for s in test]
-        first = [not s["prior_dka"] for s in test]
+        cgm = [s["cgm_recent"] for s in rows["test"]]
+        first = [not s["prior_dka"] for s in rows["test"]]
         for arm in args.arms:
             cols = arm_columns(arm)
             for name in args.models:
                 with diag.stage(f"seed {seed} {arm} {name}"):
                     if name == "rnn":
-                        prob = rnn(train, val, test, cols, args, device, ckpt_dir,
-                                   f"{run_id}_s{seed}_{arm}_rnn")
+                        prob = rnn(train, val, test, rows["test"], cols, args, device,
+                                   ckpt_dir, f"{run_id}_s{seed}_{arm}_rnn")
                     else:
-                        prob = tabular(name, train, val, test, cols, seed)
+                        prob = tabular(name, rows["train"], rows["val"], rows["test"],
+                                       cols, seed)
                 r = cluster_scores(y, prob, pid, seed=seed)
                 beats = "beats coin flips" if r["roc_auc_low"] > coin["roc_auc_high"] else "within coin range"
                 sub_cgm, sub_first = subgroup_auc(y, prob, cgm), subgroup_auc(y, prob, first)
@@ -421,8 +457,10 @@ def main() -> None:
             derived_dir=args.derived_dir, rebuild=args.rebuild, cache_dir=args.cache_dir,
             num_workers=args.num_workers, dev=args.dev)
 
-    with diag.stage("collect"):
-        samples = collect(dataset.iter_patients(), task)
+    splits = make_splits(dataset, task, args.num_workers)
+    with diag.stage("set_task"):
+        # Runs the task (cached after the first run) and splits by patient.
+        samples = [r for part in splits(args.seeds[0]) for r in meta(part)]
 
     with diag.stage("data check"):
         counts, coverage = data_check(samples)
@@ -432,7 +470,7 @@ def main() -> None:
         print(f"Saved aggregates to {out_root}")
         return
 
-    results = run(samples, args, out_root, ckpt_dir, diag.run_id, diag)
+    results = run(splits, args, out_root, ckpt_dir, diag.run_id, diag)
     write(out_root / "summary.csv", results)
     write(out_root / "summary_by_arm.csv", by_arm(results))
     print("-" * 70)

@@ -24,11 +24,13 @@ Landmarks:
 """
 
 import hashlib
+import warnings
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import polars as pl
 
 from .base_task import BaseTask
 from .dka_osf import (
@@ -38,7 +40,7 @@ from .dka_osf import (
     DX_TABLE,
     GLOOKO_CGM_TABLE,
     PH_TABLE,
-    cgm_readings,
+    cgm_frame,
     dka_times,
     event_time,
     is_dka_code,
@@ -92,6 +94,42 @@ def _day(time: datetime) -> date:
     return date(time.year, time.month, time.day)
 
 
+#: The per-channel window summary in a sample's ``summary``, in this order.
+SUMMARY_NAMES = ("mean", "mean_last14", "last", "share_observed")
+_DEFAULTS = np.array([c[2] for c in CHANNELS], dtype=np.float64)
+
+
+def window_summary(series: Any) -> List[List[float]]:
+    """Per channel of a ``lookback x C`` window, the :data:`SUMMARY_NAMES`.
+
+    For each channel: the mean over the window, the mean over its last 14
+    days, the last observed value and the share of days observed. A day is
+    observed when the value is not NaN, or, for count channels (default
+    0), when it is not 0. Means and the last value are NaN when nothing was
+    observed (all-NaN for NaN-default channels).
+
+    Returns:
+        A ``C x 4`` list of floats, one row per channel of :data:`CHANNELS`.
+
+    Examples:
+        >>> x = np.full((3, len(CHANNELS)), np.nan)
+        >>> x[:, CHANNEL_NAMES.index("visits")] = [0.0, 2.0, 0.0]
+        >>> window_summary(x)[CHANNEL_NAMES.index("visits")]
+        [0.6666666666666666, 0.6666666666666666, 2.0, 0.3333333333333333]
+    """
+    x = np.asarray(series, dtype=np.float64)
+    seen = np.where(np.isnan(_DEFAULTS), ~np.isnan(x), (x != 0) & ~np.isnan(x))
+    any_seen = seen.any(axis=0)
+    with np.errstate(all="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN windows
+        mean = np.nanmean(x, axis=0)
+        recent = np.nanmean(x[-14:], axis=0)
+    last_idx = x.shape[0] - 1 - np.argmax(seen[::-1], axis=0)
+    last = np.where(any_seen, x[last_idx, np.arange(x.shape[1])], np.nan)
+    share = seen.mean(axis=0)
+    return np.column_stack([mean, recent, last, share]).tolist()
+
+
 def _stable_seed(patient_id: str, seed: int) -> int:
     digest = hashlib.sha256(f"{seed}:{patient_id}".encode()).hexdigest()
     return int(digest[:8], 16)
@@ -121,10 +159,28 @@ class DKAForecastOSF(BaseTask):
     """Forecasts any DKA in the next ``horizon_days`` from daily event series.
 
     One sample per landmark. ``series`` is a ``lookback_days x C`` list of
-    floats, oldest day first, with the channels of :data:`CHANNELS`. The
-    label is 1 if a DKA (E10.1x, E11.1x, E13.1x in the diagnosis table or an
-    encounter's ``dxcd``) falls in the horizon. ``cgm_recent`` is 1 if CGM
-    was worn in the last 14 days of the look-back, for subgroup checks.
+    floats, oldest day first, with the channels of :data:`CHANNELS` (NaN
+    where not measured). The label is 1 if a DKA (E10.1x, E11.1x, E13.1x in
+    the diagnosis table or an encounter's ``dxcd``) falls in the horizon.
+
+    Keys outside the schema pass through ``set_task`` unchanged:
+
+    - ``summary``: :func:`window_summary` of ``series`` (``C x 4``: window
+      mean, last-14-day mean, last observed value, share of days observed;
+      NaN allowed), for tabular models and data checks, which then don't
+      need the raw series after processing;
+    - ``cgm_recent``: 1 if CGM was worn in the last 14 days of the
+      look-back; ``prior_dka``: 1 if a DKA came before the landmark (both for
+      subgroup checks); ``lead_days``: days to the DKA ahead, or
+      ``horizon_days + 1``.
+
+    The processed ``series`` (``TensorProcessor`` with z-score and missing
+    indicators) is ``lookback x 2C``: the C z-scored channels with NaN as 0,
+    then one missing indicator per channel, in the same order.
+
+    Use it with ``dataset.set_task(task, num_workers=..., split=PatientSplit(
+    ...))``: patients are processed in parallel batches, the task output is
+    cached, and the z-score is fitted on the training patients only.
 
     Args:
         lookback_days: Days of history per sample.
@@ -180,19 +236,7 @@ class DKAForecastOSF(BaseTask):
         """Every channel's value per day, over the whole record."""
         d = _Daily()
 
-        by_day: Dict[date, List[float]] = defaultdict(list)
-        hours: Dict[date, set] = defaultdict(set)
-        for time, value in cgm_readings(patient):
-            by_day[_day(time)].append(value)
-            hours[_day(time)].add(time.hour)
-        for day, values in by_day.items():
-            v = np.asarray(values)
-            d.set(day, "cgm_mean", float(v.mean()))
-            d.set(day, "cgm_min", float(v.min()))
-            d.set(day, "cgm_max", float(v.max()))
-            d.set(day, "cgm_above250", float((v > 250).mean()))
-            d.set(day, "cgm_below70", float((v < 70).mean()))
-            d.set(day, "cgm_hours", float(len(hours[day])))
+        self._cgm(patient, d)
 
         sticks: Dict[date, List[float]] = defaultdict(list)
         for e in patient.get_events(event_type=GLOOKO_BG_TABLE):
@@ -265,6 +309,26 @@ class DKAForecastOSF(BaseTask):
         for t in dkas:
             d.set(_day(t), "past_dka", 1.0)
         return d.values
+
+    @staticmethod
+    def _cgm(patient: Any, d: _Daily) -> None:
+        """Daily CGM channels, with one Polars group-by over the readings."""
+        frame = cgm_frame(patient)
+        if not frame.height:
+            return
+        v = pl.col("value")
+        per_day = frame.group_by(pl.col("timestamp").dt.date().alias("day")).agg(
+            v.mean().alias("cgm_mean"),
+            v.min().alias("cgm_min"),
+            v.max().alias("cgm_max"),
+            (v > 250).mean().alias("cgm_above250"),
+            (v < 70).mean().alias("cgm_below70"),
+            pl.col("timestamp").dt.hour().n_unique().cast(pl.Float64).alias("cgm_hours"),
+        )
+        for row in per_day.iter_rows(named=True):
+            day = row.pop("day")
+            for channel, value in row.items():
+                d.set(day, channel, float(value))
 
     def _amounts(self, patient: Any, d: _Daily) -> None:
         """Daily insulin units and carb grams; the largest source per day wins."""
@@ -345,6 +409,7 @@ class DKAForecastOSF(BaseTask):
             samples.append({
                 "patient_id": patient.patient_id,
                 "series": series.tolist(),
+                "summary": window_summary(series),
                 "label": int(bool(ahead)),
                 "cgm_recent": int(bool((cgm > 0).any())),
                 "prior_dka": int(any(x <= landmark for x in dkas)),
