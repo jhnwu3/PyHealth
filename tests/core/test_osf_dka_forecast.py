@@ -63,7 +63,10 @@ def _record(dka_day=400, days=800):
 def _task(**kw):
     from pyhealth.tasks import DKAForecastOSF
 
-    return DKAForecastOSF(**{"max_negatives": None, **kw})
+    # The original 90-day question (no gap, monthly landmarks), which the
+    # label tests below were written for; the gap has its own test.
+    return DKAForecastOSF(**{"max_negatives": None, "horizon_days": 90, "gap_days": 0,
+                             "step_days": 30, **kw})
 
 
 def test_labels_follow_up_and_recovery():
@@ -165,7 +168,7 @@ def test_window_summary():
 
 
 def _fake_samples(n_pat=160, seed=0):
-    from pyhealth.tasks.dka_osf_forecast import CHANNEL_NAMES, window_summary
+    from pyhealth.tasks.dka_osf_forecast import _DEFAULTS, CHANNEL_NAMES, window_summary
 
     rng = np.random.default_rng(seed)
     idx = {n: i for i, n in enumerate(CHANNEL_NAMES)}
@@ -173,7 +176,8 @@ def _fake_samples(n_pat=160, seed=0):
     for p in range(n_pat):
         for k in range(4):
             label = int(p % 3 == 0 and k == 3)
-            x = np.full((30, len(CHANNEL_NAMES)), np.nan)
+            # Each channel at its no-event value (NaN or 0), as the task does.
+            x = np.tile(_DEFAULTS, (30, 1))
             x[:, idx["visits"]] = rng.random(30) < 0.1
             x[:, idx["cgm_mean"]] = rng.normal(160 + 60 * label, 20, 30)
             out.append({"patient_id": f"p{p}", "series": x.tolist(),
@@ -226,44 +230,21 @@ def test_data_check_and_summaries():
     counts, cover = f.data_check(samples)
     assert {r["channel"] for r in cover if r["flag"] == "CHECK"} == set()
     assert any(r["item"] == "positive landmarks" for r in counts)
-    cols = f.arm_columns("history")
-    x = f.summaries(samples[:5], cols)
-    assert x.shape == (5, 4 * len(cols))
+    x = f.summaries(samples[:5])
+    assert x.shape == (5, 4 * len(CHANNEL_NAMES))
     assert f.parse_args(["--root", "x", "--cache-dir", "y"]).num_workers == 6
-
-
-def test_keep_channels_zeroes_values_and_indicators():
-    import torch
-
-    from pyhealth.tasks.dka_osf_forecast import CHANNEL_NAMES
-
-    f = _load_script()
-    n = len(CHANNEL_NAMES)
-    cols = f.arm_columns("history")
-    batch = {"series": torch.ones(2, 5, 2 * n), "patient_id": ["a", "b"]}
-
-    class Loader(list):
-        batch_size = 2
-
-    out = list(f.KeepChannels(Loader([batch]), cols, n))[0]["series"]
-    kept = sorted(cols + [n + j for j in cols])
-    assert out[..., kept].eq(1).all() and out.sum() == 2 * 5 * len(kept)
-    assert batch["series"].eq(1).all()  # the loader's batch is not changed in place
 
 
 def test_run_end_to_end(tmp_path):
     f = _load_script()
     args = f.parse_args(["--root", "x", "--cache-dir", "x", "--models", "logreg", "rnn",
-                         "--arms", "all", "history", "--seeds", "1", "--epochs", "3",
-                         "--device", "cpu"])
+                         "--seed", "1", "--epochs", "3", "--device", "cpu"])
+    assert not hasattr(args, "arms") and not hasattr(args, "seeds")
     rows = f.run(_fake_splits(_fake_samples()), args, tmp_path, str(tmp_path / "ckpt"), "t",
                  _Diag())
-    got = {(r["arm"], r["model"]): r for r in rows}
-    assert set(got) == {("-", "coin_flips"), ("all", "logreg"), ("all", "rnn"),
-                        ("history", "logreg"), ("history", "rnn")}
-    assert got[("all", "logreg")]["roc_auc"] > 0.9  # the planted CGM signal
-    assert got[("history", "logreg")]["roc_auc"] < 0.8  # no CGM in this arm
-    assert f.by_arm(rows)[0]["seeds"] == 1
+    got = {r["model"]: r for r in rows}
+    assert set(got) == {"coin_flips", "logreg", "rnn"}
+    assert got["logreg"]["roc_auc"] > 0.9  # the planted CGM signal
     # main() writes these rows; the coin-flip row has fewer columns than the rest.
     f.write(tmp_path / "summary.csv", rows)
     with (tmp_path / "summary.csv").open() as fh:
@@ -271,6 +252,8 @@ def test_run_end_to_end(tmp_path):
     assert len(written) == len(rows)
     assert {"auc_cgm_recent", "auc_first_episode"} <= set(written[0])
     assert written[0]["model"] == "coin_flips" and written[0]["auc_cgm_recent"] == ""
+    # The RNN has no integrated gradients in PyHealth, so no attribution files.
+    assert not (tmp_path / "attribution_matrix.csv").exists()
 
 
 def test_xgboost_in_its_own_process(tmp_path):
@@ -286,15 +269,22 @@ f = importlib.util.module_from_spec(spec); spec.loader.exec_module(f)
 import torch; torch.set_num_threads(1)
 from test_osf_dka_forecast import _fake_samples, _fake_splits, _Diag
 args = f.parse_args(["--root", "x", "--cache-dir", "x", "--models", "xgboost", "rnn",
-                     "--arms", "all", "--seeds", "1", "--epochs", "2", "--device", "cpu"])
+                     "--seed", "1", "--epochs", "2", "--device", "cpu"])
 rows = f.run(_fake_splits(_fake_samples()), args, None, {str(tmp_path / "ckpt")!r}, "t",
              _Diag())
 print("MODELS", sorted(r["model"] for r in rows))
+train, val, test = _fake_splits(_fake_samples())(1)
+prob, shap = f.tabular("xgboost", f.meta(train), f.meta(val), f.meta(test), 1)
+print("SHAP", len(shap), round(sum(r["share"] for r in shap), 3), shap[0]["rank"],
+      shap[0]["channel"])
 """)
     out = subprocess.run([sys.executable, str(driver)], capture_output=True, text=True,
                          timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
     assert "MODELS ['coin_flips', 'rnn', 'xgboost']" in out.stdout
+    # TreeSHAP: 4 window summaries x every channel, shares summing to 1,
+    # ranked, and the planted CGM signal on top.
+    assert f"SHAP {4 * len(CHANNEL_NAMES)} 1.0 1 cgm_mean" in out.stdout
 
 
 # -- the real path: an invented OSFDKADataset through set_task -------------------
@@ -359,7 +349,7 @@ def test_set_task_with_workers_and_patient_split(tmp_path):
     from pyhealth.tasks import DKAForecastOSF
     from pyhealth.tasks.dka_osf_forecast import CHANNEL_NAMES
 
-    task = DKAForecastOSF(lookback_days=30, horizon_days=30, step_days=15,
+    task = DKAForecastOSF(lookback_days=30, horizon_days=30, gap_days=0, step_days=15,
                           min_history_days=30, max_negatives=None)
     root = tmp_path / "raw"
     _write_tables(root, task.tables())
@@ -415,27 +405,128 @@ def test_task_version_is_part_of_the_cache_key():
     assert "version" in vars(_task()) and _task().version >= 2
 
 
-def test_stage_models_history_and_chefer(tmp_path):
+def test_sequence_models_history_and_integrated_gradients(tmp_path):
     f = _load_script()
-    args = f.parse_args(["--root", "x", "--cache-dir", "x", "--models", "stagenet", "stageattn", "transformer",
-                         "--arms", "all", "--seeds", "1", "--epochs", "2", "--device", "cpu"])
+    args = f.parse_args(["--root", "x", "--cache-dir", "x", "--models", "stagenet",
+                         "stageattn", "transformer", "--seed", "1", "--epochs", "3",
+                         "--ig-steps", "8", "--device", "cpu"])
     rows = f.run(_fake_splits(_fake_samples()), args, tmp_path, str(tmp_path / "ckpt"), "t",
                  _Diag())
-    assert {r["model"] for r in rows} == {"coin_flips", "stagenet", "stageattn", "transformer"}
+    models = ("stagenet", "stageattn", "transformer")
+    assert {r["model"] for r in rows} == {"coin_flips", *models}
     with (tmp_path / "training_history.csv").open() as fh:
         hist = list(csv.DictReader(fh))
-    assert {h["model"] for h in hist} == {"stagenet", "stageattn", "transformer"}
+    assert {h["model"] for h in hist} == set(models)
     assert all(h["train_loss"] and h["val_roc_auc"] for h in hist)
-    # Chefer for the attention model only; shares of each sample sum to 1.
-    with (tmp_path / "chefer_channels.csv").open() as fh:
-        ch = list(csv.DictReader(fh))
-    assert {c["model"] for c in ch} == {"stageattn", "transformer"}
-    for model in ("stageattn", "transformer"):
+
+    def read(name):
+        with (tmp_path / name).open() as fh:
+            return list(csv.DictReader(fh))
+
+    ch, days, cells = (read(f"attribution_{x}.csv") for x in ("channels", "days", "matrix"))
+    n = len(CHANNEL_NAMES)
+    for model in models:
         mine = [c for c in ch if c["model"] == model]
-        assert len(mine) == 2 * len(CHANNEL_NAMES)
+        # Every column (value and missing flag), ranked, shares summing to 1;
+        # columns now differ, and the planted CGM signal ranks first.
+        assert [int(c["rank"]) for c in mine] == list(range(1, 2 * n + 1))
         assert abs(sum(float(c["mean_share"]) for c in mine) - 1.0) < 1e-3
-    with (tmp_path / "chefer_days.csv").open() as fh:
-        days = list(csv.DictReader(fh))
-    for model in ("stageattn", "transformer"):
-        mine = [int(d["days_before_landmark"]) for d in days if d["model"] == model]
-        assert sorted(mine) == list(range(1, len(mine) + 1))
+        assert len({c["mean_share"] for c in mine}) > 2
+        # (From an empty record, CGM's value and its "recorded" flag both move.)
+        assert mine[0]["channel"] == "cgm_mean"
+        value = next(c for c in mine if (c["channel"], c["part"]) == ("cgm_mean", "value"))
+        # Under 11 positive test landmarks here, so the mean is withheld.
+        assert value["mean_signed_positive"] == ""
+        lead = [int(d["days_before_landmark"]) for d in days if d["model"] == model]
+        assert sorted(lead) == list(range(1, 31))
+        grid = [c for c in cells if c["model"] == model]
+        assert len(grid) == 30 * 2 * n
+        assert abs(sum(float(c["mean_share"]) for c in grid) - 1.0) < 1e-3
+        day = {int(d["days_before_landmark"]): float(d["mean_share"])
+               for d in days if d["model"] == model}
+        for k in (1, 15, 30):
+            row = sum(float(c["mean_share"]) for c in grid
+                      if int(c["days_before_landmark"]) == k)
+            assert abs(row - day[k]) < 1e-3
+
+
+def test_integrated_gradients_add_up_to_the_logit_change():
+    """Completeness: per sample, attributions sum to logit(input) - logit(baseline)."""
+    import torch
+
+    from pyhealth.datasets import get_dataloader
+
+    f = _load_script()
+    train, _, _ = _fake_splits(_fake_samples(n_pat=30))(0)
+    args = f.parse_args(["--root", "x", "--cache-dir", "x"])
+    model = f.build_deep("transformer", train)
+    model.eval()
+    loader = get_dataloader(train, batch_size=16, shuffle=False)
+    base = f.empty_record(train)
+    # The empty record is what the processor makes of a look-back with nothing in it.
+    n = len(CHANNEL_NAMES)
+    assert base.shape == (30, 2 * n)
+    assert torch.all(base[:, n + CHANNEL_NAMES.index("cgm_mean")] == 1)
+    attr = f.integrated_gradients(model, [next(iter(loader))], base, steps=200)
+    batch = next(iter(loader))
+    with torch.no_grad():
+        full = model(**batch)["logit"].reshape(-1)
+        empty = model(**{**batch, "series": base.expand_as(batch["series"])})["logit"]
+    gap = (full - empty.reshape(-1)).numpy()
+    assert np.allclose(attr.sum(axis=(1, 2)), gap, atol=0.05 * max(1.0, np.abs(gap).max()))
+    assert args.ig_steps == 50
+
+
+def test_gap_drops_landmarks_with_a_dka_under_way():
+    """Label window (landmark + gap, landmark + gap + horizon]; a DKA in the gap drops it."""
+    dka = (START + timedelta(days=400)).date()
+    task = _task(horizon_days=7, gap_days=7, step_days=1)
+    samples = task(_patient("P1", _record()))
+    first = START.date() + timedelta(days=30)
+    leads = sorted(s["lead_days"] for s in samples if s["label"])
+    # Positives: the DKA 8-14 days ahead, one landmark per day.
+    assert leads == list(range(8, 15))
+    for s in samples:
+        if not s["label"]:
+            assert s["lead_days"] == 15
+    # Landmarks 0-7 days before the DKA (in the gap) are gone, as are the
+    # 30 days after it.
+    landmarks = {first + timedelta(days=k) for k in range(800)}
+    kept_pos = {dka - timedelta(days=d) for d in leads}
+    gone = {dka - timedelta(days=d) for d in range(0, 8)}
+    assert not gone & kept_pos
+    last = (START + timedelta(days=780)).date()
+    n_neg = sum(1 for l in landmarks if l <= last and not 0 <= (dka - l).days <= 14
+                and not 0 <= (l - dka).days < 30 and l + timedelta(days=14) <= last)
+    assert sum(1 for s in samples if not s["label"]) == n_neg
+
+
+def test_transformer_position_code_sees_day_order():
+    """Without the code the Transformer can't tell days 2..T apart; with it, it can."""
+    import torch
+
+    from pyhealth.datasets import get_dataloader
+    from pyhealth.models import Transformer
+    from pyhealth.models.transformer import sinusoidal_positions
+
+    assert sinusoidal_positions(90, 16).shape == (90, 16)
+    assert sinusoidal_positions(5, 7).shape == (5, 7)
+    train, _, _ = _fake_splits(_fake_samples(n_pat=20))(0)
+    batch = next(iter(get_dataloader(train, batch_size=8, shuffle=False)))
+    x = batch["series"]
+    order = torch.cat([torch.tensor([0]), torch.randperm(x.shape[1] - 1) + 1])
+    shuffled = {**batch, "series": x[:, order]}
+    for code, same in ((None, True), ("sinusoidal", False)):
+        torch.manual_seed(0)
+        model = Transformer(dataset=train, embedding_dim=16, heads=2, dropout=0.0,
+                            positional_encoding=code)
+        model.eval()
+        with torch.no_grad():
+            a, b = model(**batch)["logit"], model(**shuffled)["logit"]
+        assert torch.allclose(a, b, atol=1e-5) == same
+    try:
+        Transformer(dataset=train, positional_encoding="learned")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown positional_encoding accepted")

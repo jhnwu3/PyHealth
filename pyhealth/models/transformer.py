@@ -321,6 +321,25 @@ class TransformerLayer(nn.Module):
         return emb, cls_emb
 
 
+def sinusoidal_positions(length: int, dim: int) -> torch.Tensor:
+    """Fixed sine/cosine position codes, ``[length, dim]`` (Vaswani et al., 2017).
+
+    Even columns hold ``sin(pos / 10000^(2i/dim))``, odd ones the cosine.
+
+    Example:
+        >>> sinusoidal_positions(90, 16).shape
+        torch.Size([90, 16])
+    """
+    position = torch.arange(length, dtype=torch.float32).unsqueeze(1)
+    rate = torch.exp(
+        torch.arange(0, dim, 2, dtype=torch.float32) * (-math.log(10000.0) / dim)
+    )
+    code = torch.zeros(length, dim)
+    code[:, 0::2] = torch.sin(position * rate)
+    code[:, 1::2] = torch.cos(position * rate)[:, : dim // 2]
+    return code
+
+
 class Transformer(BaseModel, CheferInterpretable):
     """Transformer model for PyHealth 2.0 datasets.
 
@@ -334,6 +353,13 @@ class Transformer(BaseModel, CheferInterpretable):
         heads (int): number of attention heads per transformer block.
         dropout (float): dropout rate applied inside transformer blocks.
         num_layers (int): number of transformer blocks per feature stream.
+        max_seq_len (int): longest sequence kept; longer ones are truncated.
+        positional_encoding (str, optional): ``"sinusoidal"`` adds the fixed
+            sine/cosine position code of Vaswani et al. (2017) to each
+            position's embedding, so the model can tell positions apart
+            (e.g. the days of a time series). Default ``None`` adds nothing:
+            attention alone treats a sequence as an unordered set, which
+            suits sets of codes.
 
     Examples:
         >>> from pyhealth.datasets import create_sample_dataset, get_dataloader
@@ -379,8 +405,15 @@ class Transformer(BaseModel, CheferInterpretable):
         dropout: float = 0.5,
         num_layers: int = 1,
         max_seq_len: int = 1024,
+        positional_encoding: Optional[str] = None,
     ):
         super().__init__(dataset=dataset)
+        if positional_encoding not in (None, "sinusoidal"):
+            raise ValueError(
+                f"positional_encoding must be None or 'sinusoidal', "
+                f"got {positional_encoding!r}"
+            )
+        self.positional_encoding = positional_encoding
         self.embedding_dim = embedding_dim
         self.heads = heads
         self.dropout = dropout
@@ -406,6 +439,13 @@ class Transformer(BaseModel, CheferInterpretable):
 
         output_size = self.label_processor.output_size()
         self.fc = nn.Linear(len(self.feature_keys) * embedding_dim, output_size)
+
+        if positional_encoding == "sinusoidal":
+            self.register_buffer(
+                "position_code",
+                sinusoidal_positions(max_seq_len, embedding_dim),
+                persistent=False,
+            )
 
     def _pool_embedding(self, x: torch.Tensor) -> torch.Tensor:
         """Pool nested embeddings to ``[batch, seq_len, hidden]`` format.
@@ -515,6 +555,10 @@ class Transformer(BaseModel, CheferInterpretable):
                     mask = mask.any(dim=-1)
             else:
                 mask = self._mask_from_embeddings(value).to(self.device)
+
+            # After the mask: the position code would make padding look real.
+            if self.positional_encoding is not None:
+                value = value + self.position_code[: value.size(1)].to(value.dtype)
 
             _, cls_emb = self.transformer[feature_key](
                 value, mask, register_hook

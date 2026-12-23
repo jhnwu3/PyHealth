@@ -1,7 +1,7 @@
 """Landmark DKA forecasting for the OSF HealthCare extract.
 
 Slides a landmark along each patient's record and asks: will a DKA happen in
-the next ``horizon_days``? Every dated event before the landmark becomes one
+the ``horizon_days`` that start ``gap_days`` after it? Every dated event before the landmark becomes one
 daily time series: CGM, fingersticks, insulin, carbs, pump alarms, labs,
 visits, medication orders, new diagnoses and past DKA episodes. Static
 fields (demographics, social history) are left out on purpose.
@@ -13,9 +13,14 @@ known predictor of the next one.
 Landmarks:
 
 - every ``step_days`` from ``min_history_days`` after the first event;
-- label 1 if a DKA falls in ``(landmark, landmark + horizon]``;
-- a negative needs ``horizon_days`` of record after it (follow-up), so a
-  record that just stops isn't read as "no DKA";
+- label 1 if a DKA falls in ``(landmark + gap, landmark + gap + horizon]``;
+- dropped if a DKA falls in the gap ``(landmark, landmark + gap]``: the
+  episode may already be under way at the landmark (a visit or lab of the
+  last days can belong to it), so the landmark is neither a clean positive
+  nor a clean negative. The gap keeps the forecast from scoring by spotting
+  an episode that has begun;
+- a negative needs ``gap_days + horizon_days`` of record after it
+  (follow-up), so a record that just stops isn't read as "no DKA";
 - skipped within ``recovery_days`` after a DKA, or with no data in the
   look-back;
 - at most ``max_negatives`` negatives per patient, chosen at random but the
@@ -157,12 +162,14 @@ class _Daily:
 
 
 class DKAForecastOSF(BaseTask):
-    """Forecasts any DKA in the next ``horizon_days`` from daily event series.
+    """Forecasts any DKA in a horizon after a gap, from daily event series.
 
     One sample per landmark. ``series`` is a ``lookback_days x C`` list of
     floats, oldest day first, with the channels of :data:`CHANNELS` (NaN
     where not measured). The label is 1 if a DKA (E10.1x, E11.1x, E13.1x in
-    the diagnosis table or an encounter's ``dxcd``) falls in the horizon.
+    the diagnosis table or an encounter's ``dxcd``) falls in
+    ``(landmark + gap, landmark + gap + horizon]``; landmarks with a DKA in
+    the gap are dropped.
 
     Keys outside the schema pass through ``set_task`` unchanged:
 
@@ -172,8 +179,8 @@ class DKAForecastOSF(BaseTask):
       need the raw series after processing;
     - ``cgm_recent``: 1 if CGM was worn in the last 14 days of the
       look-back; ``prior_dka``: 1 if a DKA came before the landmark (both for
-      subgroup checks); ``lead_days``: days to the DKA ahead, or
-      ``horizon_days + 1``.
+      subgroup checks); ``lead_days``: days from the landmark to the DKA
+      ahead, or ``gap_days + horizon_days + 1``.
 
     The processed ``series`` (``TensorProcessor`` with z-score and missing
     indicators) is ``lookback x 2C``: the C z-scored channels with NaN as 0,
@@ -185,7 +192,8 @@ class DKAForecastOSF(BaseTask):
 
     Args:
         lookback_days: Days of history per sample.
-        horizon_days: How far ahead to forecast.
+        horizon_days: Length of the forecast window.
+        gap_days: Days between the landmark and the start of the window.
         step_days: Spacing of landmarks.
         recovery_days: No landmark this soon after a DKA.
         min_history_days: First landmark this long after the first event.
@@ -193,7 +201,7 @@ class DKAForecastOSF(BaseTask):
         seed: Seed for the negative subsample.
 
     Examples:
-        >>> task = DKAForecastOSF(lookback_days=90, horizon_days=90)
+        >>> task = DKAForecastOSF(horizon_days=7, gap_days=7, step_days=7)
         >>> task.input_schema["series"][0]
         'tensor'
     """
@@ -208,8 +216,9 @@ class DKAForecastOSF(BaseTask):
     def __init__(
         self,
         lookback_days: int = 90,
-        horizon_days: int = 90,
-        step_days: int = 30,
+        horizon_days: int = 7,
+        gap_days: int = 7,
+        step_days: int = 7,
         recovery_days: int = 30,
         min_history_days: int = 30,
         max_negatives: Optional[int] = 8,
@@ -217,6 +226,7 @@ class DKAForecastOSF(BaseTask):
     ) -> None:
         self.lookback = lookback_days
         self.horizon = timedelta(days=horizon_days)
+        self.gap = timedelta(days=gap_days)
         self.step = timedelta(days=step_days)
         self.recovery = timedelta(days=recovery_days)
         self.min_history = timedelta(days=min_history_days)
@@ -224,7 +234,7 @@ class DKAForecastOSF(BaseTask):
         self.seed = seed
         # Part of the set_task cache key: raise it when the task's output
         # changes, so cached samples from older code are not reused.
-        self.version = 2
+        self.version = 3
 
     @staticmethod
     def tables() -> List[str]:
@@ -393,16 +403,21 @@ class DKAForecastOSF(BaseTask):
         a1cs = sorted((day, row["a1c"]) for day, row in days.items() if "a1c" in row)
         first, last = min(days), max(days)
         lookback = timedelta(days=self.lookback)
-        horizon_days = self.horizon.days
+        never = (self.gap + self.horizon).days + 1
+
+        def ahead_of(landmark):
+            start, end = landmark + self.gap, landmark + self.gap + self.horizon
+            return [x for x in dkas if start < x <= end]
 
         positives, negatives = [], []
         landmark = first + self.min_history
         while landmark <= last:
-            ahead = [x for x in dkas if landmark < x <= landmark + self.horizon]
+            ahead = ahead_of(landmark)
+            in_gap = any(landmark < x <= landmark + self.gap for x in dkas)
             recent = [x for x in dkas if landmark - self.recovery < x <= landmark]
-            followed = landmark + self.horizon <= last
+            followed = landmark + self.gap + self.horizon <= last
             history = any(landmark - lookback <= day < landmark for day in days)
-            if not recent and history and (ahead or followed):
+            if not recent and not in_gap and history and (ahead or followed):
                 (positives if ahead else negatives).append(landmark)
             landmark += self.step
 
@@ -414,7 +429,7 @@ class DKAForecastOSF(BaseTask):
         samples = []
         for landmark in sorted(positives + negatives):
             series = self.window(days, landmark, dkas, a1cs)
-            ahead = [x for x in dkas if landmark < x <= landmark + self.horizon]
+            ahead = ahead_of(landmark)
             cgm = series[-14:, _INDEX["cgm_hours"]]
             samples.append({
                 "patient_id": patient.patient_id,
@@ -423,6 +438,6 @@ class DKAForecastOSF(BaseTask):
                 "label": int(bool(ahead)),
                 "cgm_recent": int(bool((cgm > 0).any())),
                 "prior_dka": int(any(x <= landmark for x in dkas)),
-                "lead_days": (ahead[0] - landmark).days if ahead else horizon_days + 1,
+                "lead_days": (ahead[0] - landmark).days if ahead else never,
             })
         return samples
