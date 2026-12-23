@@ -542,3 +542,24 @@ def test_attribution_uses_at_most_ig_samples_landmarks():
     keep = f.pick_for_attribution([1] * 50 + [0] * 50, 30, seed=1)
     assert sum(1 for i in keep if i < 50) == 15
     assert f.parse_args(["--root", "x", "--cache-dir", "x"]).ig_samples == 30
+
+
+def test_integrated_gradients_with_the_model_on_the_gpu():
+    """A CPU batch and a model on MPS or CUDA (the crash of the first weekly run)."""
+    import pytest
+    import torch
+
+    from pyhealth.datasets import get_dataloader
+
+    device = ("cuda:0" if torch.cuda.is_available() else
+              "mps" if torch.backends.mps.is_available() else None)
+    if device is None:
+        pytest.skip("no GPU")
+    f = _load_script()
+    train, _, test = _fake_splits(_fake_samples(n_pat=40))(0)
+    for name in f.ATTRIBUTED:
+        model = f.build_deep(name, train).to(device)
+        attr = f.integrated_gradients(model, get_dataloader(test, batch_size=8),
+                                      f.empty_record(train), 10, [0, 3, 9])
+        assert attr.shape == (3, 30, 2 * len(CHANNEL_NAMES))
+        assert np.isfinite(attr).all()

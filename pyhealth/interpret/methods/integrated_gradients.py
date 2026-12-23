@@ -293,6 +293,13 @@ class IntegratedGradients(BaseInterpreter):
             for k, v in kwargs.items()
             if k in self.model.feature_keys
         }
+        # On the model's device, like the baselines below: a batch from a
+        # data loader is on the CPU, and the blend of input and baseline
+        # needs both on one device (e.g. a model on CUDA or MPS).
+        inputs = {
+            k: tuple(t.to(device) if isinstance(t, torch.Tensor) else t for t in v)
+            for k, v in inputs.items()
+        }
 
         # Disassemble inputs to get values and masks
         values: dict[str, torch.Tensor] = {}
