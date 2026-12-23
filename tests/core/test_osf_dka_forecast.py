@@ -530,3 +530,15 @@ def test_transformer_position_code_sees_day_order():
         pass
     else:
         raise AssertionError("unknown positional_encoding accepted")
+
+
+def test_attribution_uses_at_most_ig_samples_landmarks():
+    f = _load_script()
+    labels = [1] * 5 + [0] * 100
+    keep = f.pick_for_attribution(labels, 30, seed=1)
+    assert len(keep) == 30 and keep == sorted(keep)
+    assert sum(labels[i] for i in keep) == 5  # every positive, the rest negatives
+    assert f.pick_for_attribution(labels, 30, seed=1) == keep
+    keep = f.pick_for_attribution([1] * 50 + [0] * 50, 30, seed=1)
+    assert sum(1 for i in keep if i < 50) == 15
+    assert f.parse_args(["--root", "x", "--cache-dir", "x"]).ig_samples == 30

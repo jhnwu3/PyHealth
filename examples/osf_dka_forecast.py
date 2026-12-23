@@ -29,7 +29,9 @@ landmarks before any DKA (first-episode forecasting).
 Feature attribution:
 
 - StageNet, StageAttentionNet and Transformer: PyHealth's integrated
-  gradients on the daily series, from a baseline of an empty look-back
+  gradients on the daily series of ``--ig-samples`` test landmarks (30;
+  half with a DKA ahead when there are enough, the same ones for every
+  model), from a baseline of an empty look-back
   (nothing recorded, put through the same processor). Every day and column
   (value or missing flag) gets its own score, in log-odds. PyHealth's RNN
   doesn't support it.
@@ -118,6 +120,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42, help="Seed of the patient split.")
     p.add_argument("--ig-steps", type=int, default=50,
                    help="Integrated-gradients steps from the baseline to the input.")
+    p.add_argument("--ig-samples", type=int, default=30,
+                   help="Test landmarks interpreted (half with a DKA ahead, if there are "
+                        "enough); means need 11+, so keep this at 22 or more.")
     p.add_argument("--count-only", action="store_true", help="Data check only, no training.")
     p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--patience", type=int, default=5)
@@ -410,21 +415,64 @@ def empty_record(train):
     return processor.process(np.tile(_DEFAULTS, (days, 1)).tolist()).float()
 
 
-def integrated_gradients(model, loader, baseline, steps: int) -> np.ndarray:
+def pick_for_attribution(labels, n: int, seed: int) -> list:
+    """Indices of at most ``n`` test landmarks to interpret, sorted.
+
+    Up to half are positives (a DKA ahead), the rest negatives, drawn at
+    random but the same on every run, so the positive means have enough
+    landmarks.
+    """
+    y = np.asarray(labels).astype(bool)
+    rng = np.random.default_rng(seed)
+    pos, neg = np.flatnonzero(y), np.flatnonzero(~y)
+    k_pos = min(len(pos), n // 2)
+    k_neg = min(len(neg), n - k_pos)
+    k_pos = min(len(pos), n - k_neg)
+    pick = np.concatenate([rng.choice(pos, k_pos, replace=False),
+                           rng.choice(neg, k_neg, replace=False)])
+    return sorted(int(i) for i in pick)
+
+
+def _rows(batch: dict, rows: list) -> dict:
+    """The given rows of a collated batch (tensors and lists)."""
+    import torch
+
+    out = {}
+    for k, v in batch.items():
+        if isinstance(v, torch.Tensor) and v.dim() > 0:
+            out[k] = v[rows]
+        elif isinstance(v, (list, tuple)):
+            out[k] = [v[i] for i in rows]
+        else:
+            out[k] = v
+    return out
+
+
+def integrated_gradients(model, loader, baseline, steps: int, keep=None) -> np.ndarray:
     """Integrated gradients of the logit, ``samples x days x columns``.
 
     PyHealth's ``IntegratedGradients`` on the processed daily series: the
     input is blended from ``baseline`` (:func:`empty_record`) to the real
     values in ``steps`` steps, so every day and column (value or missing
     flag) gets its own attribution in log-odds; per sample they add up to
-    the logit minus the baseline's logit. Loader order.
+    the logit minus the baseline's logit. Only the samples at positions
+    ``keep`` (sorted, in loader order) are attributed; None attributes all.
+    Loader order.
     """
     from pyhealth.interpret.methods import IntegratedGradients
 
     model.eval()
     ig = IntegratedGradients(model, steps=steps)
-    out = []
+    wanted = None if keep is None else set(keep)
+    out, start = [], 0
     for batch in loader:
+        size = len(batch["series"])
+        if wanted is not None:
+            rows = [i - start for i in range(start, start + size) if i in wanted]
+            start += size
+            if not rows:
+                continue
+            batch = _rows(batch, rows)
         x = batch["series"]
         base = baseline.to(x.device).expand_as(x).contiguous()
         attr = ig.attribute(**batch, baseline={"series": base})["series"]
@@ -521,9 +569,11 @@ def deep(name, train, val, test, test_rows, args, device, out_dir, run_id):
         raise RuntimeError(f"{name} test predictions came back in a different order")
     attribution = None
     if name in ATTRIBUTED:
+        labels = [s["label"] for s in test_rows]
+        keep = pick_for_attribution(labels, args.ig_samples, args.seed)
         attr = integrated_gradients(model, loader(test, False), empty_record(train),
-                                    args.ig_steps)
-        attribution = attribution_rows(attr, [s["label"] for s in test_rows])
+                                    args.ig_steps, keep)
+        attribution = attribution_rows(attr, [labels[i] for i in keep])
     return np.asarray(prob).reshape(-1), history.rows, attribution
 
 
