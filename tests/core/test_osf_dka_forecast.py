@@ -417,21 +417,25 @@ def test_task_version_is_part_of_the_cache_key():
 
 def test_stage_models_history_and_chefer(tmp_path):
     f = _load_script()
-    args = f.parse_args(["--root", "x", "--cache-dir", "x", "--models", "stagenet", "stageattn",
+    args = f.parse_args(["--root", "x", "--cache-dir", "x", "--models", "stagenet", "stageattn", "transformer",
                          "--arms", "all", "--seeds", "1", "--epochs", "2", "--device", "cpu"])
     rows = f.run(_fake_splits(_fake_samples()), args, tmp_path, str(tmp_path / "ckpt"), "t",
                  _Diag())
-    assert {r["model"] for r in rows} == {"coin_flips", "stagenet", "stageattn"}
+    assert {r["model"] for r in rows} == {"coin_flips", "stagenet", "stageattn", "transformer"}
     with (tmp_path / "training_history.csv").open() as fh:
         hist = list(csv.DictReader(fh))
-    assert {h["model"] for h in hist} == {"stagenet", "stageattn"}
+    assert {h["model"] for h in hist} == {"stagenet", "stageattn", "transformer"}
     assert all(h["train_loss"] and h["val_roc_auc"] for h in hist)
     # Chefer for the attention model only; shares of each sample sum to 1.
     with (tmp_path / "chefer_channels.csv").open() as fh:
         ch = list(csv.DictReader(fh))
-    assert {c["model"] for c in ch} == {"stageattn"}
-    assert len(ch) == 2 * len(CHANNEL_NAMES)
-    assert abs(sum(float(c["mean_share"]) for c in ch) - 1.0) < 1e-3
+    assert {c["model"] for c in ch} == {"stageattn", "transformer"}
+    for model in ("stageattn", "transformer"):
+        mine = [c for c in ch if c["model"] == model]
+        assert len(mine) == 2 * len(CHANNEL_NAMES)
+        assert abs(sum(float(c["mean_share"]) for c in mine) - 1.0) < 1e-3
     with (tmp_path / "chefer_days.csv").open() as fh:
         days = list(csv.DictReader(fh))
-    assert {int(d["days_before_landmark"]) for d in days} == set(range(1, len(days) + 1))
+    for model in ("stageattn", "transformer"):
+        mine = [int(d["days_before_landmark"]) for d in days if d["model"] == model]
+        assert sorted(mine) == list(range(1, len(mine) + 1))

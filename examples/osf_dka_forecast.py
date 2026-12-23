@@ -16,7 +16,7 @@ patients only.
 Models: L1 logistic regression and XGBoost on window summaries of each
 channel (the task's ``summary`` field), and three small PyHealth models on
 the processed daily series: RNN (16 units), StageNet and StageAttentionNet
-(16-dim, 2 levels). Channel arms show where the signal is; the sequence
+(16-dim, 2 levels), and a Transformer (16-dim, 2 heads, 1 layer). Channel arms show where the signal is; the sequence
 models see an arm's channels only, the others (values and missing
 indicators) being zeroed:
 
@@ -33,7 +33,8 @@ forecasting).
 
 Outputs: ``summary.csv`` and ``summary_by_arm.csv`` (scores),
 ``training_history.csv`` (per-epoch training loss and validation loss and
-AUCs of the sequence models), and, for StageAttentionNet only,
+AUCs of the sequence models), and, for the attention models only
+(StageAttentionNet and Transformer),
 ``chefer_channels.csv`` and ``chefer_days.csv``: Chefer relevance as each
 test sample's share per channel (value and missing flag) and per day
 before the landmark, averaged.
@@ -72,11 +73,11 @@ from osf_dka_debug import RunDiagnostics  # noqa: E402
 
 MIN_PATIENTS = 11
 DEFAULT_OUT = Path(__file__).resolve().parents[2] / "dka_results" / "forecast"
-MODELS = ("logreg", "xgboost", "rnn", "stagenet", "stageattn")
+MODELS = ("logreg", "xgboost", "rnn", "stagenet", "stageattn", "transformer")
 #: Models trained on the daily series with PyHealth's Trainer.
-DEEP = ("rnn", "stagenet", "stageattn")
+DEEP = ("rnn", "stagenet", "stageattn", "transformer")
 #: Models attributed with Chefer relevance (attention models only).
-ATTRIBUTED = ("stageattn",)
+ATTRIBUTED = ("stageattn", "transformer")
 ARMS = ("all", "ehr", "device", "history")
 
 
@@ -360,7 +361,7 @@ class EpochLog(logging.Handler):
 
 def build_deep(name: str, train):
     """A small PyHealth model of kind ``name`` for the daily series."""
-    from pyhealth.models import RNN, StageAttentionNet, StageNet
+    from pyhealth.models import RNN, StageAttentionNet, StageNet, Transformer
 
     if name == "rnn":
         return RNN(dataset=train, embedding_dim=16, hidden_dim=16, dropout=0.3)
@@ -369,6 +370,10 @@ def build_deep(name: str, train):
     if name == "stageattn":
         return StageAttentionNet(dataset=train, embedding_dim=16, chunk_size=16, levels=2,
                                  dropout=0.3)
+    if name == "transformer":
+        # One attention layer over the 90 days, each day one token.
+        return Transformer(dataset=train, embedding_dim=16, heads=2, num_layers=1,
+                           dropout=0.3)
     raise ValueError(f"unknown model {name}")
 
 
@@ -377,7 +382,8 @@ def chefer_shares(model, loader) -> np.ndarray:
 
     Returns ``samples x days x columns`` relevance, each sample scaled to sum
     to 1 (absolute values), in loader order. Only attention models
-    (StageAttentionNet) are attributed: Chefer relevance follows attention.
+    (StageAttentionNet, Transformer) are attributed: Chefer relevance
+    follows attention.
     """
     from pyhealth.interpret.methods import CheferRelevance
 
